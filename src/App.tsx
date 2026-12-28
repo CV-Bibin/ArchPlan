@@ -1,0 +1,603 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AIAuditResponse,
+  AIConfig,
+  FloorDesignData,
+  FloorLevel,
+  ProjectState,
+  RoomNode,
+  StageId,
+  WallSegment,
+} from './types/architecture';
+import { createBlankProject, createReferenceVillaProject } from './utils/presets';
+import {
+  autoFitMassingToGroundWalls,
+  createGridFromMassing,
+  derivePlanRoomsForCAD,
+  extractGroundFloorRefs,
+  generateMassingFromBubbles,
+} from './utils/cadCompiler';
+import { autoPopulateFurnitureForCAD, fitPlotAndLandscapeToCAD } from './utils/furnitureLibrary';
+import { createStaircaseFromCatalog, fitStaircaseToRoom } from './utils/staircaseEngine';
+import { exportProjectJSON } from './utils/exportUtils';
+import { loadAIConfig, optimizeAndAuditWithAI, saveAIConfigOverrides } from './services/aiService';
+import { loadFirebaseStatus, saveProjectProgress } from './services/firebaseService';
+import { Header } from './components/Header';
+import { AreaTrackerBar } from './components/AreaTrackerBar';
+import { AISettingsModal } from './components/AISettingsModal';
+import { ProjectsModal } from './components/ProjectsModal';
+import { AICopilotDrawer } from './components/AICopilotDrawer';
+import { SiteProgramStep } from './components/SiteProgramStep';
+import { BubbleStudioStep } from './components/BubbleStudioStep';
+import { MassingBlockStep } from './components/MassingBlockStep';
+import { GridWallLabStep } from './components/GridWallLabStep';
+import { FinalPlanStep } from './components/FinalPlanStep';
+
+const STORAGE_KEY = 'archistudio_pro_v8_project';
+const ACTIVE_ID_KEY = 'archistudio_pro_v8_active_id';
+
+function snapshotActiveFloor(p: ProjectState): FloorDesignData {
+  return {
+    rooms: p.rooms,
+    matrix: p.matrix,
+    sketches: p.sketches,
+    snapshots: p.snapshots,
+    massing: p.massing,
+    cad: p.cad,
+  };
+}
+
+function emptyFloorFromGround(prev: ProjectState): FloorDesignData {
+  // Carry over Staircase room + Structural Grid & RCC Columns from Ground Floor for true G+1 structural alignment!
+  const gfStairRoom = prev.rooms.find((r) => r.category === 'staircase');
+  const gfStairMassing = gfStairRoom ? prev.massing.find((m) => m.roomId === gfStairRoom.id) : undefined;
+  const gfStairCadRoom = gfStairRoom ? prev.cad.rooms.find((r) => r.id === gfStairRoom.id) : undefined;
+
+  const carriedRooms: RoomNode[] = gfStairRoom
+    ? [
+        {
+          ...gfStairRoom,
+          id: `ff-stair-${Date.now()}`,
+          number: 1,
+          name: 'Stair Landing',
+          floor: 'first',
+          isMainEntrance: false,
+        },
+      ]
+    : [];
+
+  const carriedMassing =
+    carriedRooms[0] && (gfStairMassing || gfStairCadRoom)
+      ? [
+          {
+            roomId: carriedRooms[0].id,
+            xM: gfStairMassing?.xM ?? gfStairCadRoom!.xM,
+            yM: gfStairMassing?.yM ?? gfStairCadRoom!.yM,
+            wM: gfStairMassing?.wM ?? gfStairCadRoom!.wM,
+            hM: gfStairMassing?.hM ?? gfStairCadRoom!.hM,
+            lockArea: false,
+            locked: true, // locked vertically right above Ground Floor staircase!
+          },
+        ]
+      : [];
+
+  return {
+    rooms: carriedRooms,
+    matrix: {},
+    sketches: [],
+    snapshots: [],
+    massing: carriedMassing,
+    cad: {
+      gridsX: prev.cad.gridsX.map((g) => ({ ...g })),
+      gridsY: prev.cad.gridsY.map((g) => ({ ...g })),
+      columns: prev.cad.columns.map((c) => ({ ...c })),
+      walls: [],
+      openings: [],
+      rooms: [],
+      trees: prev.cad.trees.map((t) => ({ ...t })),
+      roofOverhangM: prev.cad.roofOverhangM,
+      cellAssignments: {},
+      furniture: [],
+      staircases: (prev.cad.staircases || []).map((st) => ({
+        ...st,
+        id: `ff-${st.id}`,
+        mode: 'down' as const,
+        locked: true,
+      })),
+      labelOffsets: {},
+    },
+  };
+}
+
+function normalizeProject(parsed: ProjectState): ProjectState {
+  return {
+    ...parsed,
+    activeFloor: parsed.activeFloor === 'first' ? 'first' : 'ground',
+    groundCompleted: Boolean(parsed.groundCompleted),
+    floorStore: parsed.floorStore || {},
+    massing: Array.isArray(parsed.massing) ? parsed.massing : [],
+    cad: {
+      ...parsed.cad,
+      cellAssignments: parsed.cad.cellAssignments || {},
+      furniture: Array.isArray(parsed.cad.furniture) ? parsed.cad.furniture : [],
+      staircases: Array.isArray(parsed.cad.staircases) ? parsed.cad.staircases : [],
+      labelOffsets: parsed.cad.labelOffsets || {},
+    },
+  };
+}
+
+export default function App() {
+  const [stage, setStage] = useState<StageId>(1);
+  const [project, setProject] = useState<ProjectState>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as ProjectState;
+        if (parsed?.site && Array.isArray(parsed?.rooms) && parsed?.cad) {
+          return normalizeProject(parsed);
+        }
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return createBlankProject();
+  });
+
+  const [aiConfig, setAIConfig] = useState<AIConfig>(() => loadAIConfig());
+  const [aiModalOpen, setAIModalOpen] = useState(false);
+  const [projectsModalOpen, setProjectsModalOpen] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(ACTIVE_ID_KEY) || null;
+    } catch {
+      return null;
+    }
+  });
+  const [savingProject, setSavingProject] = useState(false);
+  const [firebaseConfigured, setFirebaseConfigured] = useState(() => loadFirebaseStatus().configured);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [aiLoading, setAILoading] = useState(false);
+  const [audit, setAudit] = useState<AIAuditResponse | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
+    } catch {
+      // ignore quota errors
+    }
+  }, [project]);
+
+  useEffect(() => {
+    try {
+      if (activeProjectId) localStorage.setItem(ACTIVE_ID_KEY, activeProjectId);
+      else localStorage.removeItem(ACTIVE_ID_KEY);
+    } catch {
+      // ignore
+    }
+  }, [activeProjectId]);
+
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
+  };
+
+  // Prepares Stage 05 rooms + door-aware furniture + clean plot/trees/legend EVERY time Stage 05 is opened!
+  const prepareFinalSheet = (prev: ProjectState): ProjectState => {
+    const activeRooms =
+      prev.cad.rooms.length > 0
+        ? prev.cad.rooms
+        : derivePlanRoomsForCAD(prev.site, prev.rooms, prev.massing, prev.cad);
+
+    if (activeRooms.length === 0) return prev;
+
+    let nextStairs = prev.cad.staircases || [];
+    if (nextStairs.length === 0) {
+      const stairRooms = activeRooms.filter(
+        (r) => r.category === 'staircase' || r.name.toLowerCase().includes('stair')
+      );
+      if (stairRooms.length > 0) {
+        nextStairs = stairRooms.map((sr) => {
+          const base = createStaircaseFromCatalog('dogleg', sr.xM + sr.wM / 2, sr.yM + sr.hM / 2, sr.id, {
+            mode: prev.activeFloor === 'first' ? 'down' : 'up',
+          });
+          return fitStaircaseToRoom(base, sr);
+        });
+      }
+    }
+    const needsFurn = !prev.cad.furniture || prev.cad.furniture.length === 0;
+    const nextCadBase = { ...prev.cad, rooms: activeRooms, staircases: nextStairs };
+    const furn = needsFurn ? autoPopulateFurnitureForCAD(nextCadBase, activeRooms) : prev.cad.furniture;
+    const fit = fitPlotAndLandscapeToCAD(prev.site, nextCadBase);
+
+    return {
+      ...prev,
+      groundCompleted: prev.activeFloor === 'ground' ? true : prev.groundCompleted,
+      site: { ...prev.site, plotCorners: fit.plotCorners },
+      cad: {
+        ...nextCadBase,
+        furniture: furn,
+        trees: prev.cad.trees.length ? prev.cad.trees : fit.trees,
+        legendPos: prev.cad.legendPos || fit.legendPos,
+      },
+    };
+  };
+
+  const handleNewBlank = () => {
+    setProject(createBlankProject());
+    setActiveProjectId(null);
+    setAudit(null);
+    setStage(1);
+    notify('Started clean blank project.');
+  };
+
+  const handleLoadSample = () => {
+    setProject(createReferenceVillaProject());
+    setActiveProjectId(null);
+    setAudit(null);
+    notify('Loaded optional Sample Reference (Kerala Courtyard Villa). Navigate Stages 01–05 freely.');
+  };
+
+  const handleQuickSaveProject = async () => {
+    setSavingProject(true);
+    const res = await saveProjectProgress(project, stage, activeProjectId);
+    setSavingProject(false);
+    setActiveProjectId(res.id);
+    setFirebaseConfigured(loadFirebaseStatus().configured);
+    if (res.warning) {
+      notify(res.warning);
+    } else {
+      notify(
+        res.savedTo === 'firebase'
+          ? `Saved "${project.site.projectName || 'Untitled Residence'}" to Firebase Cloud!`
+          : `Saved "${project.site.projectName || 'Untitled Residence'}" to Saved Projects!`
+      );
+    }
+  };
+
+  // Seamless Ground <-> First Floor switching!
+  const handleSwitchFloor = (targetFloor: FloorLevel, openStage?: StageId) => {
+    if (targetFloor === project.activeFloor) {
+      if (openStage) setStage(openStage);
+      return;
+    }
+
+    setProject((prev) => {
+      const savedCurrent = snapshotActiveFloor(prev);
+      const nextStore = { ...prev.floorStore, [prev.activeFloor]: savedCurrent };
+      const existingTarget = nextStore[targetFloor];
+      const loadedTarget =
+        existingTarget || (targetFloor === 'first' ? emptyFloorFromGround(prev) : createBlankProject());
+
+      return {
+        ...prev,
+        activeFloor: targetFloor,
+        groundCompleted: targetFloor === 'first' ? true : prev.groundCompleted,
+        rooms: loadedTarget.rooms,
+        matrix: loadedTarget.matrix,
+        sketches: loadedTarget.sketches,
+        snapshots: loadedTarget.snapshots,
+        massing: loadedTarget.massing,
+        cad: loadedTarget.cad,
+        floorStore: nextStore,
+      };
+    });
+
+    if (openStage) setStage(openStage);
+    notify(
+      targetFloor === 'first'
+        ? 'Switched to First Floor (FF) — Ground Floor structural grid & staircase carried over!'
+        : 'Switched back to Ground Floor (GF).'
+    );
+  };
+
+  const handleStartFirstFloor = () => {
+    handleSwitchFloor('first', 1);
+  };
+
+  const handleProceedToMassing = () => {
+    setProject((prev) => {
+      const fresh = generateMassingFromBubbles(prev.site, prev.rooms);
+      if (prev.activeFloor === 'first' && prev.floorStore.ground) {
+        const gfRefs = extractGroundFloorRefs(prev.floorStore.ground);
+        const aligned = autoFitMassingToGroundWalls(
+          fresh,
+          prev.rooms,
+          gfRefs,
+          Math.max(4.5, prev.site.houseWidthM || 10),
+          Math.max(4.5, prev.site.houseLengthM || 12)
+        );
+        return { ...prev, massing: aligned };
+      }
+      return { ...prev, massing: fresh };
+    });
+    setStage(3);
+    notify(
+      project.activeFloor === 'first'
+        ? 'Generated First Floor blocks snapped to Ground Floor load-bearing walls & room bays!'
+        : 'Generated proportional rectangular blocks from your bubbles — resize & align flush before gridding!'
+    );
+  };
+
+  const handleGenerateGridFromMassing = () => {
+    const gridCAD = createGridFromMassing(project.site, project.rooms, project.massing, project.cad.trees);
+    setProject((prev) => ({
+      ...prev,
+      cad: {
+        ...gridCAD,
+        furniture: [],
+        staircases: prev.cad.staircases || [],
+        labelOffsets: {},
+      },
+    }));
+    setStage(4);
+    notify(`Extracted ${gridCAD.gridsX.length}×${gridCAD.gridsY.length} structural grid directly from your rectangular massing!`);
+  };
+
+  const handleProceedToFinalPlan = () => {
+    setProject((prev) => prepareFinalSheet(prev));
+    setStage(5);
+  };
+
+  const handleSelectStage = (next: StageId) => {
+    if (next === 3 && project.massing.length === 0 && project.rooms.length > 0) {
+      setProject((prev) => {
+        const fresh = generateMassingFromBubbles(prev.site, prev.rooms);
+        if (prev.activeFloor === 'first' && prev.floorStore.ground) {
+          const gfRefs = extractGroundFloorRefs(prev.floorStore.ground);
+          return {
+            ...prev,
+            massing: autoFitMassingToGroundWalls(
+              fresh,
+              prev.rooms,
+              gfRefs,
+              Math.max(4.5, prev.site.houseWidthM || 10),
+              Math.max(4.5, prev.site.houseLengthM || 12)
+            ),
+          };
+        }
+        return { ...prev, massing: fresh };
+      });
+    } else if (next === 5) {
+      setProject((prev) => prepareFinalSheet(prev));
+    }
+    setStage(next);
+  };
+
+  const handleUpdateClientTarget = (groundSqFt: number, firstSqFt: number) => {
+    setProject((prev) => ({
+      ...prev,
+      site: {
+        ...prev.site,
+        groundTargetSqFt: groundSqFt,
+        firstTargetSqFt: firstSqFt,
+      },
+    }));
+    notify(
+      groundSqFt + firstSqFt > 0
+        ? `Client target updated (~${(groundSqFt + firstSqFt).toLocaleString()} sq.ft)`
+        : 'Client target cleared'
+    );
+  };
+
+  const handleRunOptimize = async () => {
+    if (project.rooms.length === 0) {
+      notify('Add rooms in Stage 01 before running AI optimization.');
+      return;
+    }
+    setAILoading(true);
+    try {
+      const res = await optimizeAndAuditWithAI(project, aiConfig, 'bubbles');
+      setAudit(res);
+      if (res.roomPositions) {
+        setProject((prev) => ({
+          ...prev,
+          rooms: prev.rooms.map((r) => {
+            const p = res.roomPositions?.[r.id];
+            if (!p || r.lock !== 'FREE') return r;
+            const tx = Math.min(0.88, Math.max(0.12, Number(p.x) || r.x));
+            const ty = Math.min(0.88, Math.max(0.12, Number(p.y) || r.y));
+            return { ...r, x: r.x + (tx - r.x) * 0.72, y: r.y + (ty - r.y) * 0.72, vx: 0, vy: 0 };
+          }),
+        }));
+      }
+      setCopilotOpen(true);
+      notify(`Optimized via ${res.providerLabel}`);
+    } finally {
+      setAILoading(false);
+    }
+  };
+
+  const handleRunAudit = async () => {
+    setAILoading(true);
+    try {
+      const res = await optimizeAndAuditWithAI(project, aiConfig, 'cad_audit');
+      setAudit(res);
+      setCopilotOpen(true);
+      notify(`CAD Audit complete (${res.providerLabel})`);
+    } finally {
+      setAILoading(false);
+    }
+  };
+
+  const handleImportJSON = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as ProjectState;
+        if (parsed?.site && Array.isArray(parsed?.rooms) && parsed?.cad) {
+          setProject(normalizeProject(parsed));
+          notify(`Opened "${parsed.site.projectName || 'Project'}"`);
+        } else {
+          notify('Invalid ArchiStudio JSON file.');
+        }
+      } catch {
+        notify('Failed to parse JSON file.');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleSaveAIConfig = (key: string, model: string, baseUrl: string) => {
+    saveAIConfigOverrides(key, model, baseUrl);
+    setAIConfig(loadAIConfig());
+    notify('AI settings saved.');
+  };
+
+  // Ground Floor drafted walls passed as a structural reference trace while designing First Floor!
+  const groundOverlayWalls: WallSegment[] =
+    project.activeFloor === 'first' ? project.floorStore.ground?.cad?.walls || [] : [];
+  const otherFloorData =
+    project.activeFloor === 'ground' ? project.floorStore.first : project.floorStore.ground;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-slate-100 text-slate-900">
+      <Header
+        currentStage={stage}
+        setStage={handleSelectStage}
+        projectName={project.site.projectName}
+        floorsCount={project.site.floorsCount}
+        activeFloor={project.activeFloor}
+        groundCompleted={project.groundCompleted}
+        onSwitchFloor={(fl) => handleSwitchFloor(fl)}
+        vastuEnabled={project.site.vastuEnabled}
+        onToggleVastu={() =>
+          setProject((prev) => ({ ...prev, site: { ...prev.site, vastuEnabled: !prev.site.vastuEnabled } }))
+        }
+        aiConfig={aiConfig}
+        onOpenAISettings={() => setAIModalOpen(true)}
+        onToggleCopilot={() => setCopilotOpen((v) => !v)}
+        copilotOpen={copilotOpen}
+        firebaseConfigured={firebaseConfigured}
+        savingProject={savingProject}
+        onQuickSaveProject={handleQuickSaveProject}
+        onOpenProjectsModal={() => {
+          setFirebaseConfigured(loadFirebaseStatus().configured);
+          setProjectsModalOpen(true);
+        }}
+        onNewBlank={handleNewBlank}
+        onLoadSample={handleLoadSample}
+        onExportJSON={() => exportProjectJSON(project)}
+        onImportJSON={handleImportJSON}
+      />
+
+      <AreaTrackerBar
+        stage={stage}
+        activeFloor={project.activeFloor}
+        site={project.site}
+        rooms={project.rooms}
+        massing={project.massing}
+        cad={project.cad}
+        otherFloorData={otherFloorData}
+        onUpdateClientTarget={handleUpdateClientTarget}
+      />
+
+      <main className="flex-1">
+        {stage === 1 && (
+          <SiteProgramStep
+            project={project}
+            setProject={setProject}
+            onLoadSample={handleLoadSample}
+            onNext={() => setStage(2)}
+            onOptimizeAndNext={async () => {
+              await handleRunOptimize();
+              setStage(2);
+            }}
+          />
+        )}
+
+        {stage === 2 && (
+          <BubbleStudioStep
+            project={project}
+            setProject={setProject}
+            onOptimizeAI={handleRunOptimize}
+            aiLoading={aiLoading}
+            onProceedToMassing={handleProceedToMassing}
+            groundOverlayWalls={groundOverlayWalls}
+          />
+        )}
+
+        {stage === 3 && (
+          <MassingBlockStep
+            project={project}
+            setProject={setProject}
+            onBackToBubbles={() => setStage(2)}
+            onGenerateGridFromMassing={handleGenerateGridFromMassing}
+            onNotify={notify}
+            groundOverlayWalls={groundOverlayWalls}
+            groundFloorData={project.activeFloor === 'first' ? project.floorStore.ground : undefined}
+          />
+        )}
+
+        {stage === 4 && (
+          <GridWallLabStep
+            project={project}
+            setProject={setProject}
+            onBackToMassing={() => setStage(3)}
+            onNext={handleProceedToFinalPlan}
+            groundOverlayWalls={groundOverlayWalls}
+          />
+        )}
+
+        {stage === 5 && (
+          <FinalPlanStep
+            project={project}
+            setProject={setProject}
+            onRunAudit={handleRunAudit}
+            aiLoading={aiLoading}
+            onNotify={notify}
+            onStartFirstFloor={handleStartFirstFloor}
+            onSwitchFloor={(fl) => handleSwitchFloor(fl, 5)}
+          />
+        )}
+      </main>
+
+      <AISettingsModal
+        open={aiModalOpen}
+        onClose={() => setAIModalOpen(false)}
+        config={aiConfig}
+        onSave={handleSaveAIConfig}
+      />
+
+      <ProjectsModal
+        open={projectsModalOpen}
+        onClose={() => {
+          setProjectsModalOpen(false);
+          setFirebaseConfigured(loadFirebaseStatus().configured);
+        }}
+        project={project}
+        stage={stage}
+        activeProjectId={activeProjectId}
+        onSaved={(id, savedTo, name, warning) => {
+          setActiveProjectId(id);
+          setProject((prev) => ({ ...prev, site: { ...prev.site, projectName: name } }));
+          notify(warning || (savedTo === 'firebase' ? `Saved "${name}" to Firebase Cloud!` : `Saved "${name}" locally!`));
+        }}
+        onOpenProject={(loaded, loadedStage, id, name) => {
+          setProject(normalizeProject(loaded));
+          setActiveProjectId(id);
+          setStage(loadedStage);
+          setAudit(null);
+          notify(`Opened "${name}" (Stage 0${loadedStage})`);
+        }}
+      />
+
+      <AICopilotDrawer
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
+        project={project}
+        aiConfig={aiConfig}
+        audit={audit}
+        aiLoading={aiLoading}
+        onRunOptimize={handleRunOptimize}
+        onRunAudit={handleRunAudit}
+      />
+
+      {toast && (
+        <div className="no-print fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-lg">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
