@@ -10,7 +10,7 @@ import { computeStaircaseGeometry } from '../utils/staircaseEngine';
 import { fmtDim, wallLength } from '../utils/cadCompiler';
 
 interface Isometric3DPlanSVGProps {
-  svgRef: React.RefObject<SVGSVGElement | null>;
+ svgRef: React.Ref<SVGSVGElement>;
   site: SiteConfig;
   cad: CADFloorPlan;
   rooms: PlanRoomZone[];
