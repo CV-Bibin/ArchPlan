@@ -1,5 +1,6 @@
 import { ProjectState, WallSegment } from '../types/architecture';
 import { staircaseToDXFSegments } from './staircaseEngine';
+import { getShapeAreaSqFt, polygonCentroid } from './cadCompiler';
 
 function dxfLine(layer: string, x1: number, y1: number, x2: number, y2: number, color = 7): string {
   return [
@@ -136,10 +137,9 @@ export function exportProjectToDXF(project: ProjectState) {
   });
 
   cad.rooms.forEach((r) => {
-    const cx = r.xM + r.wM / 2;
-    const cy = r.yM + r.hM / 2;
+    const [cx, cy] = polygonCentroid(r);
     entities.push(dxfText('ROOM_TEXT', cx - 0.6, cy, 0.24, r.name.toUpperCase(), 7));
-    entities.push(dxfText('ROOM_TEXT', cx - 0.55, cy + 0.35, 0.16, `${r.wM.toFixed(2)}x${r.hM.toFixed(2)}m`, 8));
+    entities.push(dxfText('ROOM_TEXT', cx - 0.55, cy + 0.35, 0.16, `${getShapeAreaSqFt(r)} SQ.FT`, 8));
   });
 
   const dxf = [

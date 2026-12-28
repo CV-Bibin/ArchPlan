@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AIAuditResponse,
   AIConfig,
@@ -12,10 +12,12 @@ import {
 import { createBlankProject, createReferenceVillaProject } from './utils/presets';
 import {
   autoFitMassingToGroundWalls,
+  buildCADDirectlyFromMassing,
   createGridFromMassing,
   derivePlanRoomsForCAD,
   extractGroundFloorRefs,
   generateMassingFromBubbles,
+  isOrthogonalPolygon,
 } from './utils/cadCompiler';
 import { autoPopulateFurnitureForCAD, fitPlotAndLandscapeToCAD } from './utils/furnitureLibrary';
 import { createStaircaseFromCatalog, fitStaircaseToRoom } from './utils/staircaseEngine';
@@ -126,22 +128,129 @@ function normalizeProject(parsed: ProjectState): ProjectState {
   };
 }
 
+interface ProjectHistory {
+  past: ProjectState[];
+  present: ProjectState;
+  future: ProjectState[];
+}
+
+function loadInitialProject(): ProjectState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ProjectState;
+      if (parsed?.site && Array.isArray(parsed?.rooms) && parsed?.cad) {
+        return normalizeProject(parsed);
+      }
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+  return createBlankProject();
+}
+
 export default function App() {
   const [stage, setStage] = useState<StageId>(1);
-  const [project, setProject] = useState<ProjectState>(() => {
+  const [hist, setHist] = useState<ProjectHistory>(() => ({
+    past: [],
+    present: loadInitialProject(),
+    future: [],
+  }));
+  const project = hist.present;
+  const histRef = useRef<ProjectHistory>(hist);
+  histRef.current = hist;
+
+  // Reliable burst coalescing:
+  // - Continuous pointermove / slider drags fire every 16-80ms -> coalesced into ONE clean Undo step.
+  // - Releasing the pointer (or pausing >360ms) seals the step so the next click ALWAYS gets its own Undo step.
+  // - Never relies on a sticky pointerDown flag (native <select> / <input type="color"> can never break Undo!).
+  // - Deep JSON comparison prevents no-op duplicate snapshots from ever polluting Undo history!
+  const lastEditTimeRef = useRef(0);
+  const presentJsonRef = useRef<string>('');
+  if (!presentJsonRef.current) {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as ProjectState;
-        if (parsed?.site && Array.isArray(parsed?.rooms) && parsed?.cad) {
-          return normalizeProject(parsed);
-        }
-      }
+      presentJsonRef.current = JSON.stringify(hist.present);
     } catch {
-      // ignore corrupted storage
+      presentJsonRef.current = '';
     }
-    return createBlankProject();
-  });
+  }
+
+  useEffect(() => {
+    const sealBurst = () => {
+      lastEditTimeRef.current = 0;
+    };
+    window.addEventListener('pointerup', sealBurst, true);
+    window.addEventListener('pointercancel', sealBurst, true);
+    window.addEventListener('keyup', sealBurst, true);
+    return () => {
+      window.removeEventListener('pointerup', sealBurst, true);
+      window.removeEventListener('pointercancel', sealBurst, true);
+      window.removeEventListener('keyup', sealBurst, true);
+    };
+  }, []);
+
+  const setProject: React.Dispatch<React.SetStateAction<ProjectState>> = useCallback((action) => {
+    const cur = histRef.current;
+    const next = typeof action === 'function' ? action(cur.present) : action;
+    if (next === cur.present) return;
+
+    let nextJson = '';
+    try {
+      nextJson = JSON.stringify(next);
+      if (nextJson === presentJsonRef.current) return; // identical data -> skip no-op!
+    } catch {
+      // fallback if unserializable
+    }
+
+    const now = Date.now();
+    const isContinuousBurst = lastEditTimeRef.current > 0 && now - lastEditTimeRef.current < 360;
+    lastEditTimeRef.current = now;
+
+    // Deep-freeze snapshot pushed into `past` so later mutations can never corrupt history
+    let snapshot: ProjectState = cur.present;
+    try {
+      if (presentJsonRef.current) snapshot = JSON.parse(presentJsonRef.current) as ProjectState;
+    } catch {
+      snapshot = cur.present;
+    }
+
+    const updated: ProjectHistory = isContinuousBurst
+      ? { ...cur, present: next }
+      : { past: [...cur.past.slice(-49), snapshot], present: next, future: [] };
+
+    presentJsonRef.current = nextJson;
+    histRef.current = updated;
+    setHist(updated);
+  }, []);
+
+  // Silent updater for background physics / view-prep so it NEVER creates fake Undo steps
+  const setProjectSilent: React.Dispatch<React.SetStateAction<ProjectState>> = useCallback((action) => {
+    const cur = histRef.current;
+    const next = typeof action === 'function' ? action(cur.present) : action;
+    if (next === cur.present) return;
+    try {
+      const nextJson = JSON.stringify(next);
+      if (nextJson === presentJsonRef.current) return;
+      presentJsonRef.current = nextJson;
+    } catch {
+      // ignore
+    }
+    const updated: ProjectHistory = { ...cur, present: next };
+    histRef.current = updated;
+    setHist(updated);
+  }, []);
+
+  const resetProjectHistory = useCallback((nextProject: ProjectState) => {
+    lastEditTimeRef.current = 0;
+    try {
+      presentJsonRef.current = JSON.stringify(nextProject);
+    } catch {
+      presentJsonRef.current = '';
+    }
+    const updated: ProjectHistory = { past: [], present: nextProject, future: [] };
+    histRef.current = updated;
+    setHist(updated);
+  }, []);
 
   const [aiConfig, setAIConfig] = useState<AIConfig>(() => loadAIConfig());
   const [aiModalOpen, setAIModalOpen] = useState(false);
@@ -177,10 +286,77 @@ export default function App() {
     }
   }, [activeProjectId]);
 
-  const notify = (msg: string) => {
+  const notify = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
-  };
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const cur = histRef.current;
+    if (cur.past.length === 0) return;
+    const previous = cur.past[cur.past.length - 1];
+    const updated: ProjectHistory = {
+      past: cur.past.slice(0, -1),
+      present: previous,
+      future: [cur.present, ...cur.future.slice(0, 49)],
+    };
+    lastEditTimeRef.current = 0; // immediately allow next user edit to push a fresh Undo step!
+    try {
+      presentJsonRef.current = JSON.stringify(previous);
+    } catch {
+      presentJsonRef.current = '';
+    }
+    histRef.current = updated;
+    setHist(updated);
+    notify(`Undid (${updated.past.length} steps left)`);
+  }, [notify]);
+
+  const handleRedo = useCallback(() => {
+    const cur = histRef.current;
+    if (cur.future.length === 0) return;
+    const next = cur.future[0];
+    const updated: ProjectHistory = {
+      past: [...cur.past.slice(-49), cur.present],
+      present: next,
+      future: cur.future.slice(1),
+    };
+    lastEditTimeRef.current = 0;
+    try {
+      presentJsonRef.current = JSON.stringify(next);
+    } catch {
+      presentJsonRef.current = '';
+    }
+    histRef.current = updated;
+    setHist(updated);
+    notify(`Redid (${updated.future.length} steps left)`);
+  }, [notify]);
+
+  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z across ALL 5 stages!
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      // Preserve native text undo inside text fields & textareas; allow app Undo on buttons, sliders, color pickers, number boxes, canvas!
+      if (
+        tag === 'TEXTAREA' ||
+        (tag === 'INPUT' && ['text', 'search', 'password', 'email', 'url'].includes((el as HTMLInputElement).type))
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))
+      ) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
 
   // Prepares Stage 05 rooms + door-aware furniture + clean plot/trees/legend EVERY time Stage 05 is opened!
   const prepareFinalSheet = (prev: ProjectState): ProjectState => {
@@ -224,7 +400,7 @@ export default function App() {
   };
 
   const handleNewBlank = () => {
-    setProject(createBlankProject());
+    resetProjectHistory(createBlankProject());
     setActiveProjectId(null);
     setAudit(null);
     setStage(1);
@@ -232,7 +408,7 @@ export default function App() {
   };
 
   const handleLoadSample = () => {
-    setProject(createReferenceVillaProject());
+    resetProjectHistory(createReferenceVillaProject());
     setActiveProjectId(null);
     setAudit(null);
     notify('Loaded optional Sample Reference (Kerala Courtyard Villa). Navigate Stages 01–05 freely.');
@@ -320,22 +496,31 @@ export default function App() {
   };
 
   const handleGenerateGridFromMassing = () => {
-    const gridCAD = createGridFromMassing(project.site, project.rooms, project.massing, project.cad.trees);
+    const hasAngled = project.massing.some(
+      (b) => b.polygon && b.polygon.length >= 3 && !isOrthogonalPolygon(b.polygon)
+    );
+    const nextCAD = hasAngled
+      ? buildCADDirectlyFromMassing(project.site, project.rooms, project.matrix, project.massing, project.cad.trees)
+      : createGridFromMassing(project.site, project.rooms, project.massing, project.cad.trees);
     setProject((prev) => ({
       ...prev,
       cad: {
-        ...gridCAD,
+        ...nextCAD,
         furniture: [],
         staircases: prev.cad.staircases || [],
         labelOffsets: {},
       },
     }));
     setStage(4);
-    notify(`Extracted ${gridCAD.gridsX.length}×${gridCAD.gridsY.length} structural grid directly from your rectangular massing!`);
+    notify(
+      hasAngled
+        ? `Built exact custom-shape walls (${nextCAD.walls.length} segments) directly from your angled/custom room polygons!`
+        : `Extracted ${nextCAD.gridsX.length}×${nextCAD.gridsY.length} structural grid directly from your room shapes (including L/U/T cutouts)!`
+    );
   };
 
   const handleProceedToFinalPlan = () => {
-    setProject((prev) => prepareFinalSheet(prev));
+    setProjectSilent((prev) => prepareFinalSheet(prev));
     setStage(5);
   };
 
@@ -359,7 +544,7 @@ export default function App() {
         return { ...prev, massing: fresh };
       });
     } else if (next === 5) {
-      setProject((prev) => prepareFinalSheet(prev));
+      setProjectSilent((prev) => prepareFinalSheet(prev));
     }
     setStage(next);
   };
@@ -426,7 +611,7 @@ export default function App() {
       try {
         const parsed = JSON.parse(String(reader.result)) as ProjectState;
         if (parsed?.site && Array.isArray(parsed?.rooms) && parsed?.cad) {
-          setProject(normalizeProject(parsed));
+          resetProjectHistory(normalizeProject(parsed));
           notify(`Opened "${parsed.site.projectName || 'Project'}"`);
         } else {
           notify('Invalid ArchiStudio JSON file.');
@@ -475,6 +660,12 @@ export default function App() {
           setFirebaseConfigured(loadFirebaseStatus().configured);
           setProjectsModalOpen(true);
         }}
+        canUndo={hist.past.length > 0}
+        canRedo={hist.future.length > 0}
+        undoCount={hist.past.length}
+        redoCount={hist.future.length}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onNewBlank={handleNewBlank}
         onLoadSample={handleLoadSample}
         onExportJSON={() => exportProjectJSON(project)}
@@ -510,6 +701,7 @@ export default function App() {
           <BubbleStudioStep
             project={project}
             setProject={setProject}
+            setProjectSilent={setProjectSilent}
             onOptimizeAI={handleRunOptimize}
             aiLoading={aiLoading}
             onProceedToMassing={handleProceedToMassing}
@@ -521,6 +713,10 @@ export default function App() {
           <MassingBlockStep
             project={project}
             setProject={setProject}
+            canUndo={hist.past.length > 0}
+            canRedo={hist.future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             onBackToBubbles={() => setStage(2)}
             onGenerateGridFromMassing={handleGenerateGridFromMassing}
             onNotify={notify}
@@ -533,6 +729,10 @@ export default function App() {
           <GridWallLabStep
             project={project}
             setProject={setProject}
+            canUndo={hist.past.length > 0}
+            canRedo={hist.future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             onBackToMassing={() => setStage(3)}
             onNext={handleProceedToFinalPlan}
             groundOverlayWalls={groundOverlayWalls}
@@ -543,6 +743,10 @@ export default function App() {
           <FinalPlanStep
             project={project}
             setProject={setProject}
+            canUndo={hist.past.length > 0}
+            canRedo={hist.future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             onRunAudit={handleRunAudit}
             aiLoading={aiLoading}
             onNotify={notify}
@@ -574,7 +778,7 @@ export default function App() {
           notify(warning || (savedTo === 'firebase' ? `Saved "${name}" to Firebase Cloud!` : `Saved "${name}" locally!`));
         }}
         onOpenProject={(loaded, loadedStage, id, name) => {
-          setProject(normalizeProject(loaded));
+          resetProjectHistory(normalizeProject(loaded));
           setActiveProjectId(id);
           setStage(loadedStage);
           setAudit(null);

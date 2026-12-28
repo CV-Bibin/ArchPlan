@@ -21,6 +21,7 @@ import {
   Crosshair,
   Plus,
   Droplets,
+  Shapes,
 } from 'lucide-react';
 import {
   FloorDesignData,
@@ -28,6 +29,7 @@ import {
   ProjectState,
   RoomCategory,
   RoomNode,
+  RoomShapeKind,
   RoomZone,
   SizePreset,
   WallSegment,
@@ -45,11 +47,21 @@ import {
   generateMassingFromBubbles,
   getAreaStatus,
   getClientTargetSummary,
+  getShapeAreaSqFt,
+  getShapeAreaSqM,
+  getShapePolygon,
   GroundRoomRef,
+  makePresetPolygon,
+  normalizeBlockFromPolygon,
+  polygonCentroid,
+  polygonsOverlap,
   relaxMassingOverlaps,
+  rotatePolygon90,
   round2,
+  scalePolygonToBox,
   snapValue,
   SQFT_PER_SQM,
+  translatePolygon,
   WALL_ALLOWANCE_FACTOR,
 } from '../utils/cadCompiler';
 import { compassAtScreenAngle, evaluateRoom, makeMatrixKey, normalizeDeg } from '../utils/vastuEngine';
@@ -58,6 +70,10 @@ import { NorthCompassSVG } from './NorthCompassSVG';
 interface MassingBlockStepProps {
   project: ProjectState;
   setProject: React.Dispatch<React.SetStateAction<ProjectState>>;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onBackToBubbles: () => void;
   onGenerateGridFromMassing: () => void;
   onNotify?: (msg: string) => void;
@@ -73,6 +89,17 @@ interface AlignGuide {
   isGroundWall?: boolean;
 }
 
+const SHAPE_PRESET_BTNS: { kind: RoomShapeKind; label: string }[] = [
+  { kind: 'rect', label: 'Rect' },
+  { kind: 'l_ne', label: 'L-NE' },
+  { kind: 'l_nw', label: 'L-NW' },
+  { kind: 'l_se', label: 'L-SE' },
+  { kind: 'l_sw', label: 'L-SW' },
+  { kind: 'u_shape', label: 'U-Shape' },
+  { kind: 't_shape', label: 'T-Shape' },
+  { kind: 'chamfer', label: 'Chamfer' },
+];
+
 const QUICK_FF_SPACES: { label: string; category: RoomCategory; zone: RoomZone }[] = [
   { label: 'Bedroom', category: 'bedroom', zone: 'private' },
   { label: 'Master Bed', category: 'master_bedroom', zone: 'private' },
@@ -85,6 +112,10 @@ const QUICK_FF_SPACES: { label: string; category: RoomCategory; zone: RoomZone }
 export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   project,
   setProject,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onBackToBubbles,
   onGenerateGridFromMassing,
   onNotify,
@@ -95,6 +126,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   const isFirstFloor = project.activeFloor === 'first';
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [vertexEditMode, setVertexEditMode] = useState<boolean>(false);
   const [snapStep, setSnapStep] = useState<number>(0.15);
   const [unit, setUnit] = useState<'m' | 'ft'>('m');
   const [showBubbles, setShowBubbles] = useState(!isFirstFloor);
@@ -105,14 +137,13 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   const [showAdjacency, setShowAdjacency] = useState(true);
   const [zoom, setZoom] = useState(1);
 
-  const [past, setPast] = useState<MassingBlock[][]>([]);
-  const [future, setFuture] = useState<MassingBlock[][]>([]);
-  const dragStartMassingRef = useRef<MassingBlock[] | null>(null);
+
 
   const [guides, setGuides] = useState<AlignGuide[]>([]);
   const [dragOp, setDragOp] = useState<
     | { kind: 'move'; roomId: string; offsetX: number; offsetY: number }
     | { kind: 'resize'; roomId: string; handle: ResizeHandle; orig: MassingBlock }
+    | { kind: 'vertex'; roomId: string; vertexIdx: number }
     | null
   >(null);
 
@@ -148,28 +179,10 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
 
   const commitMassing = useCallback(
     (updater: (prev: MassingBlock[]) => MassingBlock[]) => {
-      setPast((p) => [...p.slice(-29), massing]);
-      setFuture([]);
       setProject((prev) => ({ ...prev, massing: updater(prev.massing) }));
     },
-    [massing, setProject]
+    [setProject]
   );
-
-  const undo = useCallback(() => {
-    if (!past.length) return;
-    const last = past[past.length - 1];
-    setPast((p) => p.slice(0, -1));
-    setFuture((f) => [massing, ...f.slice(0, 29)]);
-    setProject((prev) => ({ ...prev, massing: last }));
-  }, [past, massing, setProject]);
-
-  const redo = useCallback(() => {
-    if (!future.length) return;
-    const next = future[0];
-    setFuture((f) => f.slice(1));
-    setPast((p) => [...p, massing]);
-    setProject((prev) => ({ ...prev, massing: next }));
-  }, [future, massing, setProject]);
 
   const selectedBlock = useMemo(() => massing.find((b) => b.roomId === selectedId) || null, [massing, selectedId]);
   const selectedRoom = useMemo(() => rooms.find((r) => r.id === selectedId) || null, [rooms, selectedId]);
@@ -184,16 +197,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        undo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
-        e.preventDefault();
-        redo();
-        return;
-      }
+
       if (!selectedBlock || selectedBlock.locked) return;
 
       if (e.key.toLowerCase() === 'r') {
@@ -201,6 +205,9 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
         commitMassing((prev) =>
           prev.map((b) => {
             if (b.roomId !== selectedBlock.roomId) return b;
+            if (b.polygon && b.polygon.length >= 3) {
+              return normalizeBlockFromPolygon(b, rotatePolygon90(b.polygon));
+            }
             const cx = b.xM + b.wM / 2;
             const cy = b.yM + b.hM / 2;
             const nw = b.hM;
@@ -220,21 +227,25 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
         const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
         commitMassing((prev) =>
-          prev.map((b) =>
-            b.roomId === selectedBlock.roomId
-              ? {
-                  ...b,
-                  xM: round2(Math.max(0, Math.min(houseW - b.wM, b.xM + dx))),
-                  yM: round2(Math.max(0, Math.min(houseH - b.hM, b.yM + dy))),
-                }
-              : b
-          )
+          prev.map((b) => {
+            if (b.roomId !== selectedBlock.roomId) return b;
+            const nx = round2(Math.max(0, Math.min(houseW - b.wM, b.xM + dx)));
+            const ny = round2(Math.max(0, Math.min(houseH - b.hM, b.yM + dy)));
+            const adx = nx - b.xM;
+            const ady = ny - b.yM;
+            return {
+              ...b,
+              xM: nx,
+              yM: ny,
+              polygon: b.polygon ? translatePolygon(b.polygon, adx, ady) : undefined,
+            };
+          })
         );
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedBlock, undo, redo, commitMassing, houseW, houseH, snapStep]);
+  }, [selectedBlock, commitMassing, houseW, houseH, snapStep]);
 
   // Compute overlaps & adjacency satisfaction
   const overlapSet = useMemo(() => {
@@ -244,14 +255,14 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       for (let j = i + 1; j < massing.length; j++) {
         const a = massing[i];
         const b = massing[j];
-        const x1 = Math.max(a.xM, b.xM);
-        const y1 = Math.max(a.yM, b.yM);
-        const x2 = Math.min(a.xM + a.wM, b.xM + b.wM);
-        const y2 = Math.min(a.yM + a.hM, b.yM + b.hM);
-        if (x2 - x1 > 0.04 && y2 - y1 > 0.04) {
+        if (polygonsOverlap(a, b)) {
+          const x1 = Math.max(a.xM, b.xM);
+          const y1 = Math.max(a.yM, b.yM);
+          const x2 = Math.min(a.xM + a.wM, b.xM + b.wM);
+          const y2 = Math.min(a.yM + a.hM, b.yM + b.hM);
           overlapping.add(a.roomId);
           overlapping.add(b.roomId);
-          rects.push({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+          rects.push({ x: x1, y: y1, w: Math.max(0.05, x2 - x1), h: Math.max(0.05, y2 - y1) });
         }
       }
     }
@@ -267,7 +278,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   };
 
   const massingNetSqM = useMemo(
-    () => round2(massing.reduce((s, b) => s + b.wM * b.hM, 0)),
+    () => round2(massing.reduce((s, b) => s + getShapeAreaSqM(b), 0)),
     [massing]
   );
   const massingNetSqFt = Math.round(massingNetSqM * SQFT_PER_SQM);
@@ -420,14 +431,26 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       const rawY = p.yM - dragOp.offsetY;
       const snapped = snapWithGuides(blk.roomId, rawX, rawY, blk.wM, blk.hM);
       setGuides(snapped.activeGuides);
+      const dx = snapped.xM - blk.xM;
+      const dy = snapped.yM - blk.yM;
+      if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return;
       setProject((prev) => ({
         ...prev,
-        massing: prev.massing.map((b) => (b.roomId === blk.roomId ? { ...b, xM: snapped.xM, yM: snapped.yM } : b)),
+        massing: prev.massing.map((b) =>
+          b.roomId === blk.roomId
+            ? {
+                ...b,
+                xM: snapped.xM,
+                yM: snapped.yM,
+                polygon: b.polygon ? translatePolygon(b.polygon, dx, dy) : undefined,
+              }
+            : b
+        ),
       }));
     } else if (dragOp.kind === 'resize') {
       const { orig, handle, roomId } = dragOp;
       const room = rooms.find((r) => r.id === roomId);
-      const targetAreaM2 = room ? room.targetSqFt / SQFT_PER_SQM : orig.wM * orig.hM;
+      const targetAreaM2 = room ? room.targetSqFt / SQFT_PER_SQM : getShapeAreaSqM(orig);
       const minSide = 0.9;
 
       let x1 = orig.xM;
@@ -460,7 +483,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       let wM = round2(x2 - x1);
       let hM = round2(y2 - y1);
 
-      if (orig.lockArea) {
+      if (orig.lockArea && (!orig.polygon || orig.polygon.length === 4)) {
         if (handle === 'e' || handle === 'w') {
           hM = round2(Math.max(minSide, targetAreaM2 / wM));
         } else if (handle === 'n' || handle === 's') {
@@ -470,19 +493,51 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
         }
       }
 
+      const newBox = { xM: round2(x1), yM: round2(y1), wM, hM };
+      const scaledPoly = orig.polygon && orig.polygon.length >= 3 ? scalePolygonToBox(orig.polygon, orig, newBox) : undefined;
+
       setProject((prev) => ({
         ...prev,
-        massing: prev.massing.map((b) => (b.roomId === roomId ? { ...b, xM: round2(x1), yM: round2(y1), wM, hM } : b)),
+        massing: prev.massing.map((b) =>
+          b.roomId === roomId ? { ...b, ...newBox, polygon: scaledPoly } : b
+        ),
+      }));
+    } else if (dragOp.kind === 'vertex') {
+      const blk = massing.find((b) => b.roomId === dragOp.roomId);
+      if (!blk || blk.locked) return;
+      const rx = snapResizeEdge(p.xM, 'x');
+      const ry = snapResizeEdge(p.yM, 'y');
+      const activeGuides: AlignGuide[] = [];
+      if (rx.guide) activeGuides.push(rx.guide);
+      if (ry.guide) activeGuides.push(ry.guide);
+
+      // Also snap vertex to sibling vertices (for crisp L-shape 90° right angles!)
+      const pts = getShapePolygon(blk).map(([x, y]) => [x, y] as [number, number]);
+      let vx = rx.val;
+      let vy = ry.val;
+      const n = pts.length;
+      const prevPt = pts[(dragOp.vertexIdx - 1 + n) % n];
+      const nextPt = pts[(dragOp.vertexIdx + 1) % n];
+      if (!e.shiftKey) {
+        if (Math.abs(vx - prevPt[0]) < 0.14) { vx = prevPt[0]; activeGuides.push({ axis: 'x', posM: vx }); }
+        else if (Math.abs(vx - nextPt[0]) < 0.14) { vx = nextPt[0]; activeGuides.push({ axis: 'x', posM: vx }); }
+        if (Math.abs(vy - prevPt[1]) < 0.14) { vy = prevPt[1]; activeGuides.push({ axis: 'y', posM: vy }); }
+        else if (Math.abs(vy - nextPt[1]) < 0.14) { vy = nextPt[1]; activeGuides.push({ axis: 'y', posM: vy }); }
+      }
+      setGuides(activeGuides);
+
+      const curPt = pts[dragOp.vertexIdx];
+      if (Math.abs(curPt[0] - vx) < 0.001 && Math.abs(curPt[1] - vy) < 0.001) return;
+      pts[dragOp.vertexIdx] = [round2(vx), round2(vy)];
+      const updatedBlock = normalizeBlockFromPolygon({ ...blk, shapeKind: 'custom' }, pts);
+      setProject((prev) => ({
+        ...prev,
+        massing: prev.massing.map((b) => (b.roomId === blk.roomId ? updatedBlock : b)),
       }));
     }
   };
 
   const handlePointerUp = () => {
-    if (dragOp && dragStartMassingRef.current) {
-      setPast((p) => [...p.slice(-29), dragStartMassingRef.current!]);
-      setFuture([]);
-    }
-    dragStartMassingRef.current = null;
     setDragOp(null);
     setGuides([]);
   };
@@ -554,8 +609,6 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       locked: false,
     };
 
-    setPast((p) => [...p.slice(-29), massing]);
-    setFuture([]);
     setProject((prev) => ({
       ...prev,
       rooms: [...prev.rooms, newRoom],
@@ -590,7 +643,73 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
 
   const patchSelected = (patch: Partial<MassingBlock>) => {
     if (!selectedId) return;
-    commitMassing((prev) => prev.map((b) => (b.roomId === selectedId ? { ...b, ...patch } : b)));
+    commitMassing((prev) =>
+      prev.map((b) => {
+        if (b.roomId !== selectedId) return b;
+        const nextBox = {
+          xM: patch.xM ?? b.xM,
+          yM: patch.yM ?? b.yM,
+          wM: patch.wM ?? b.wM,
+          hM: patch.hM ?? b.hM,
+        };
+        let nextPoly = patch.polygon !== undefined ? patch.polygon : b.polygon;
+        if (
+          patch.polygon === undefined &&
+          b.polygon &&
+          b.polygon.length >= 3 &&
+          (patch.xM !== undefined || patch.yM !== undefined || patch.wM !== undefined || patch.hM !== undefined)
+        ) {
+          nextPoly = scalePolygonToBox(b.polygon, b, nextBox);
+        }
+        return { ...b, ...patch, polygon: nextPoly };
+      })
+    );
+  };
+
+  const applyShapePresetToSelected = (kind: RoomShapeKind) => {
+    if (!selectedBlock || selectedBlock.locked) return;
+    const poly = makePresetPolygon(kind, selectedBlock.xM, selectedBlock.yM, selectedBlock.wM, selectedBlock.hM);
+    commitMassing((prev) =>
+      prev.map((b) =>
+        b.roomId === selectedBlock.roomId
+          ? { ...b, shapeKind: kind, polygon: poly }
+          : b
+      )
+    );
+    if (kind !== 'rect') setVertexEditMode(true);
+    else setVertexEditMode(false);
+    onNotify?.(
+      kind === 'rect'
+        ? 'Reset room to Rectangle.'
+        : `Converted to ${kind.toUpperCase()} — drag any corner or click (+) on any edge to reshape!`
+    );
+  };
+
+  const insertVertexOnEdge = (roomId: string, edgeIdx: number) => {
+    commitMassing((prev) =>
+      prev.map((b) => {
+        if (b.roomId !== roomId || b.locked) return b;
+        const pts = getShapePolygon(b).map(([x, y]) => [x, y] as [number, number]);
+        const a = pts[edgeIdx];
+        const c = pts[(edgeIdx + 1) % pts.length];
+        const mid: [number, number] = [round2((a[0] + c[0]) / 2), round2((a[1] + c[1]) / 2)];
+        pts.splice(edgeIdx + 1, 0, mid);
+        return normalizeBlockFromPolygon({ ...b, shapeKind: 'custom' }, pts);
+      })
+    );
+    setVertexEditMode(true);
+  };
+
+  const removeVertexAt = (roomId: string, vertexIdx: number) => {
+    commitMassing((prev) =>
+      prev.map((b) => {
+        if (b.roomId !== roomId || b.locked) return b;
+        const pts = getShapePolygon(b).map(([x, y]) => [x, y] as [number, number]);
+        if (pts.length <= 3) return b;
+        pts.splice(vertexIdx, 1);
+        return normalizeBlockFromPolygon({ ...b, shapeKind: 'custom' }, pts);
+      })
+    );
   };
 
   const topCompass = compassAtScreenAngle(0, northAngle);
@@ -727,8 +846,8 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
           </div>
 
           <div className="flex items-center gap-1">
-            <button onClick={undo} disabled={!past.length} className="rounded border border-slate-300 bg-white p-1 text-slate-600 disabled:opacity-35" title="Undo (Ctrl+Z)"><Undo2 className="h-3.5 w-3.5" /></button>
-            <button onClick={redo} disabled={!future.length} className="rounded border border-slate-300 bg-white p-1 text-slate-600 disabled:opacity-35" title="Redo (Ctrl+Y)"><Redo2 className="h-3.5 w-3.5" /></button>
+            <button onClick={onUndo} disabled={!canUndo} className="rounded border border-slate-300 bg-white p-1 text-slate-600 disabled:opacity-35" title="Undo (Ctrl+Z)"><Undo2 className="h-3.5 w-3.5" /></button>
+            <button onClick={onRedo} disabled={!canRedo} className="rounded border border-slate-300 bg-white p-1 text-slate-600 disabled:opacity-35" title="Redo (Ctrl+Y)"><Redo2 className="h-3.5 w-3.5" /></button>
             <button onClick={() => setZoom((z) => Math.min(2.6, round2(z + 0.15)))} className="rounded border border-slate-300 bg-white p-1 text-slate-600"><ZoomIn className="h-3.5 w-3.5" /></button>
             <button onClick={() => setZoom((z) => Math.max(0.55, round2(z - 0.15)))} className="rounded border border-slate-300 bg-white p-1 text-slate-600"><ZoomOut className="h-3.5 w-3.5" /></button>
             <button onClick={() => setZoom(1)} className="rounded border border-slate-300 bg-white p-1 text-slate-600"><Maximize2 className="h-3.5 w-3.5" /></button>
@@ -893,22 +1012,29 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
               </g>
             )}
 
-            {/* Proportional Room Rectangles */}
+            {/* Proportional Room Shapes (Rectangles, L-Shapes, U-Shapes, T-Shapes, Chamfers & Custom Polygons!) */}
             {massing.map((b) => {
               const r = rooms.find((rm) => rm.id === b.roomId);
               if (!r) return null;
               const zm = ZONE_META[r.zone];
               const isSel = selectedId === b.roomId;
               const isOvl = overlapSet.ids.has(b.roomId);
-              const actualSf = Math.round(b.wM * b.hM * SQFT_PER_SQM);
+              const pts = getShapePolygon(b);
+              const isCustomPoly = Boolean(b.polygon && b.polygon.length >= 3);
+              const polyPtsStr = pts.map(([px, py]) => `${(px * pxPerM).toFixed(1)},${(py * pxPerM).toFixed(1)}`).join(' ');
+              const exactSqM = getShapeAreaSqM(b);
+              const actualSf = Math.round(exactSqM * SQFT_PER_SQM);
               const approxBuiltSf = Math.round(actualSf * WALL_ALLOWANCE_FACTOR);
               const diff = actualSf - r.targetSqFt;
               const rx = b.xM * pxPerM;
               const ry = b.yM * pxPerM;
               const rw = b.wM * pxPerM;
               const rh = b.hM * pxPerM;
+              const [centX, centY] = polygonCentroid(b);
+              const lx = centX * pxPerM;
+              const ly = centY * pxPerM;
               const ev = evaluateRoom(
-                { category: r.category, x: (b.xM + b.wM / 2) / houseW, y: (b.yM + b.hM / 2) / houseH },
+                { category: r.category, x: centX / houseW, y: centY / houseH },
                 site.vastuEnabled,
                 northAngle
               );
@@ -917,38 +1043,51 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
               const handleHit = (handle: ResizeHandle) => (e: React.PointerEvent) => {
                 e.stopPropagation();
                 if (b.locked) return;
-                dragStartMassingRef.current = massing;
-                setDragOp({ kind: 'resize', roomId: b.roomId, handle, orig: { ...b } });
+                setDragOp({ kind: 'resize', roomId: b.roomId, handle, orig: { ...b, polygon: b.polygon ? b.polygon.map(([x, y]) => [x, y] as [number, number]) : undefined } });
               };
+
+              const showVertices = isSel && !b.locked && (vertexEditMode || isCustomPoly);
 
               return (
                 <g key={b.roomId}>
-                  <rect
-                    x={rx}
-                    y={ry}
-                    width={rw}
-                    height={rh}
+                  <polygon
+                    points={polyPtsStr}
                     fill={zm.bubbleFill}
                     fillOpacity={isFirstFloor ? 0.78 : 0.88}
                     stroke={isSel ? '#0f172a' : isOvl ? '#dc2626' : gfCheck?.wallAlignedEdges === 4 ? '#059669' : zm.bubbleStroke}
-                    strokeWidth={isSel ? 2.5 : gfCheck?.wallAlignedEdges === 4 ? 2 : 1.5}
+                    strokeWidth={isSel ? 2.4 : gfCheck?.wallAlignedEdges === 4 ? 2 : 1.5}
+                    strokeLinejoin="round"
                     className={b.locked ? 'cursor-not-allowed' : 'cursor-move'}
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       setSelectedId(b.roomId);
                       if (!b.locked) {
                         const p = toMeters(e);
-                        dragStartMassingRef.current = massing;
                         setDragOp({ kind: 'move', roomId: b.roomId, offsetX: p.xM - b.xM, offsetY: p.yM - b.yM });
                       }
                     }}
                   />
 
-                  {/* Status dot (or GF wall alignment badge on FF) */}
+                  {/* Subtle bounding box outline when editing a custom shape */}
+                  {isSel && isCustomPoly && (
+                    <rect
+                      x={rx}
+                      y={ry}
+                      width={rw}
+                      height={rh}
+                      fill="none"
+                      stroke="#94a3b8"
+                      strokeWidth="0.8"
+                      strokeDasharray="3 3"
+                      className="pointer-events-none"
+                    />
+                  )}
+
+                  {/* Status dot */}
                   <circle
-                    cx={rx + rw - 8}
-                    cy={ry + 8}
-                    r="4"
+                    cx={lx + 24}
+                    cy={ly - 16}
+                    r="3.5"
                     fill={
                       gfCheck
                         ? gfCheck.wallAlignedEdges === 4
@@ -965,17 +1104,17 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
                     className="pointer-events-none"
                   />
 
-                  {/* Crisp Architectural Room Callout with Exact Net + Approx Built-Up Sq.Ft */}
+                  {/* Crisp Architectural Room Callout Anchored Inside the True Polygon Centroid! */}
                   <g className="pointer-events-none">
-                    <text x={rx + rw / 2} y={ry + rh / 2 - 9} textAnchor="middle" fill="#0f172a" fontSize={rw < 75 ? '8' : '9.6'} fontWeight="800">
+                    <text x={lx} y={ly - 9} textAnchor="middle" fill="#0f172a" fontSize={rw < 75 ? '8' : '9.4'} fontWeight="800">
                       {r.number}. {r.name.toUpperCase()}
                     </text>
-                    <text x={rx + rw / 2} y={ry + rh / 2 + 3} textAnchor="middle" fill="#1e293b" fontSize="8" fontFamily="monospace" fontWeight="700">
-                      {fmtDim(b.wM, unit)} × {fmtDim(b.hM, unit)}
+                    <text x={lx} y={ly + 3} textAnchor="middle" fill="#1e293b" fontSize="7.8" fontFamily="monospace" fontWeight="700">
+                      {isCustomPoly ? `${exactSqM.toFixed(2)} m² (${pts.length} pts)` : `${fmtDim(b.wM, unit)} × ${fmtDim(b.hM, unit)}`}
                     </text>
                     <text
-                      x={rx + rw / 2}
-                      y={ry + rh / 2 + 14}
+                      x={lx}
+                      y={ly + 14}
                       textAnchor="middle"
                       fill={Math.abs(diff) <= 18 ? '#047857' : '#b45309'}
                       fontSize="7.5"
@@ -986,8 +1125,8 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
                     </text>
                     {gfCheck && rh >= 56 && (
                       <text
-                        x={rx + rw / 2}
-                        y={ry + rh / 2 + 24}
+                        x={lx}
+                        y={ly + 24}
                         textAnchor="middle"
                         fill={gfCheck.wallAlignedEdges === 4 ? '#047857' : gfCheck.maxCantileverM > 0.25 ? '#dc2626' : '#0f766e'}
                         fontSize="6.7"
@@ -1003,8 +1142,77 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
                     )}
                   </g>
 
-                  {/* 8-Point CAD Resize Handles when selected */}
-                  {isSel && !b.locked && (
+                  {/* Edge Lengths + Interactive (+) Midpoint Insert + Draggable Corner Vertices! */}
+                  {showVertices && (
+                    <g>
+                      {pts.map(([x1, y1], vi) => {
+                        const [x2, y2] = pts[(vi + 1) % pts.length];
+                        const segLen = Math.hypot(x2 - x1, y2 - y1);
+                        const mx = ((x1 + x2) / 2) * pxPerM;
+                        const my = ((y1 + y2) / 2) * pxPerM;
+                        return (
+                          <g key={`ed-${vi}`}>
+                            {segLen >= 0.45 && (
+                              <text
+                                x={mx}
+                                y={my - 7}
+                                textAnchor="middle"
+                                fill="#0f766e"
+                                fontSize="7.2"
+                                fontFamily="monospace"
+                                fontWeight="800"
+                                stroke="rgba(255,255,255,0.9)"
+                                strokeWidth="2.5"
+                                paintOrder="stroke"
+                                className="pointer-events-none"
+                              >
+                                {fmtDim(segLen, unit)}
+                              </text>
+                            )}
+                            {/* Clickable (+) Midpoint Handle to split edge into a new corner! */}
+                            {segLen >= 0.5 && (
+                              <g
+                                transform={`translate(${mx}, ${my})`}
+                                className="cursor-pointer"
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  insertVertexOnEdge(b.roomId, vi);
+                                }}
+                              >
+                                <circle r="5.5" fill="#10b981" stroke="#ffffff" strokeWidth="1.4" />
+                                <line x1="-2.5" y1="0" x2="2.5" y2="0" stroke="#ffffff" strokeWidth="1.4" />
+                                <line x1="0" y1="-2.5" x2="0" y2="2.5" stroke="#ffffff" strokeWidth="1.4" />
+                              </g>
+                            )}
+                          </g>
+                        );
+                      })}
+                      {/* Draggable Corner Vertex Diamonds (Double-Click to remove corner when >3 pts) */}
+                      {pts.map(([vx, vy], vi) => (
+                        <circle
+                          key={`vx-${vi}`}
+                          cx={vx * pxPerM}
+                          cy={vy * pxPerM}
+                          r="6.2"
+                          fill="#0f172a"
+                          stroke="#2dd4bf"
+                          strokeWidth="2"
+                          className="cursor-move"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            setDragOp({ kind: 'vertex', roomId: b.roomId, vertexIdx: vi });
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            if (pts.length > 3) removeVertexAt(b.roomId, vi);
+                          }}
+                        />
+                      ))}
+                    </g>
+                  )}
+
+                  {/* 8-Point CAD Bounding Resize Handles when selected & NOT in vertex-only edit */}
+                  {isSel && !b.locked && !showVertices && (
                     <g>
                       {([
                         { h: 'nw' as ResizeHandle, x: rx, y: ry, cur: 'cursor-nwse-resize' },
@@ -1236,10 +1444,52 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
               <div>
                 <div className="text-sm font-bold text-slate-900">{selectedRoom.number}. {selectedRoom.name}</div>
                 <div className="font-mono text-[11px] text-slate-600">
-                  Net: <strong className="text-slate-900">{Math.round(selectedBlock.wM * selectedBlock.hM * SQFT_PER_SQM)} sf</strong> ({(selectedBlock.wM * selectedBlock.hM).toFixed(2)} m²) · Built-Up:{' '}
-                  <strong className="text-emerald-700">~{Math.round(selectedBlock.wM * selectedBlock.hM * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR)} sf</strong>
+                  Exact Net: <strong className="text-slate-900">{getShapeAreaSqFt(selectedBlock)} sf</strong> ({getShapeAreaSqM(selectedBlock).toFixed(2)} m²) · Built-Up:{' '}
+                  <strong className="text-emerald-700">~{Math.round(getShapeAreaSqFt(selectedBlock) * WALL_ALLOWANCE_FACTOR)} sf</strong>
                 </div>
               </div>
+
+              {/* CUSTOM SHAPE STUDIO: L-Shape, U-Shape, T-Shape, Chamfer & Free Polygon Corners! */}
+              {!selectedBlock.locked && (
+                <div className="space-y-1.5 rounded-lg border border-sky-200 bg-sky-50/60 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-sky-950">
+                      <Shapes className="h-3.5 w-3.5 text-sky-700" /> Room Shape (L / U / Custom)
+                    </span>
+                    <button
+                      onClick={() => setVertexEditMode((v) => !v)}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${
+                        vertexEditMode || (selectedBlock.polygon && selectedBlock.polygon.length >= 3)
+                          ? 'bg-slate-900 text-teal-300'
+                          : 'border border-sky-300 bg-white text-sky-900 hover:bg-sky-100'
+                      }`}
+                    >
+                      {vertexEditMode || (selectedBlock.polygon && selectedBlock.polygon.length >= 3) ? 'Vertices ON' : 'Edit Corners'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 font-mono text-[9.5px]">
+                    {SHAPE_PRESET_BTNS.map((sp) => {
+                      const active = (selectedBlock.shapeKind || 'rect') === sp.kind;
+                      return (
+                        <button
+                          key={sp.kind}
+                          onClick={() => applyShapePresetToSelected(sp.kind)}
+                          className={`rounded border py-1 font-bold transition-all ${
+                            active
+                              ? 'border-slate-900 bg-slate-900 text-teal-300'
+                              : 'border-sky-200 bg-white text-slate-700 hover:border-sky-500 hover:bg-sky-100'
+                          }`}
+                        >
+                          {sp.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="text-[9.5px] leading-snug text-sky-900/80">
+                    Drag <strong>dark dots</strong> to move corners, click green <strong>(+)</strong> on any edge to add a corner, or <strong>double-click</strong> a corner to delete it.
+                  </div>
+                </div>
+              )}
 
               {/* FIRST FLOOR EXCLUSIVE: Below-Floor Wall & Exact Room Match Box! */}
               {hasGroundRefs && selectedGroundAnalysis && (
@@ -1374,7 +1624,14 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
               </label>
 
               <button
-                onClick={() => patchSelected({ wM: selectedBlock.hM, hM: selectedBlock.wM })}
+                onClick={() => {
+                  if (selectedBlock.polygon && selectedBlock.polygon.length >= 3) {
+                    const rot = normalizeBlockFromPolygon(selectedBlock, rotatePolygon90(selectedBlock.polygon));
+                    commitMassing((prev) => prev.map((b) => (b.roomId === selectedBlock.roomId ? rot : b)));
+                  } else {
+                    patchSelected({ wM: selectedBlock.hM, hM: selectedBlock.wM });
+                  }
+                }}
                 className="flex w-full items-center justify-center gap-1.5 rounded border border-slate-300 bg-white py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 <RotateCw className="h-3.5 w-3.5" /> Swap Width ↔ Length (R)

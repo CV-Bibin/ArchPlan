@@ -9,6 +9,7 @@ import {
   PlanRoomZone,
   RoomCategory,
   RoomNode,
+  RoomShapeKind,
   RoomZone,
   SiteConfig,
   StructuralColumn,
@@ -19,6 +20,391 @@ import { DEFAULT_FINISH_BY_CAT } from './presets';
 import { makeMatrixKey } from './vastuEngine';
 
 export const round2 = (v: number) => Math.round(v * 100) / 100;
+
+// =========================================================================
+// CUSTOM POLYGON / L-SHAPE / ANY-SHAPE GEOMETRY & EXACT SHOELACE AREA ENGINE
+// =========================================================================
+
+export interface PolyShapeLike {
+  xM: number;
+  yM: number;
+  wM: number;
+  hM: number;
+  polygon?: [number, number][];
+  exactAreaSqM?: number;
+}
+
+export function getShapePolygon(shape: PolyShapeLike): [number, number][] {
+  if (shape.polygon && shape.polygon.length >= 3) {
+    return shape.polygon;
+  }
+  const { xM, yM, wM, hM } = shape;
+  return [
+    [round2(xM), round2(yM)],
+    [round2(xM + wM), round2(yM)],
+    [round2(xM + wM), round2(yM + hM)],
+    [round2(xM), round2(yM + hM)],
+  ];
+}
+
+/** Exact polygon area in square meters via Shoelace formula */
+export function polygonAreaSqM(pts: [number, number][]): number {
+  if (!pts || pts.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    sum += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(sum) * 0.5;
+}
+
+/** Exact floor area in square meters for any rectangle, L-shape, U-shape, chamfer, or custom polygon */
+export function getShapeAreaSqM(shape: PolyShapeLike): number {
+  if (shape.polygon && shape.polygon.length >= 3) {
+    return polygonAreaSqM(shape.polygon);
+  }
+  if (typeof shape.exactAreaSqM === 'number' && shape.exactAreaSqM > 0) {
+    return shape.exactAreaSqM;
+  }
+  return Math.max(0, shape.wM * shape.hM);
+}
+
+export function getShapeAreaSqFt(shape: PolyShapeLike): number {
+  return Math.round(getShapeAreaSqM(shape) * SQFT_PER_SQM);
+}
+
+export function polygonBounds(pts: [number, number][]): { xM: number; yM: number; wM: number; hM: number } {
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  return {
+    xM: round2(minX),
+    yM: round2(minY),
+    wM: round2(Math.max(0.45, maxX - minX)),
+    hM: round2(Math.max(0.45, maxY - minY)),
+  };
+}
+
+/** Ray-casting Point-in-Polygon test (supports concave L/U/T/custom polygons!) */
+export function pointInPolygon(px: number, py: number, pts: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0];
+    const yi = pts[i][1];
+    const xj = pts[j][0];
+    const yj = pts[j][1];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+/** Visual interior label anchor (guaranteed INSIDE concave L-shapes / U-shapes!) */
+export function polygonCentroid(shape: PolyShapeLike): [number, number] {
+  const pts = getShapePolygon(shape);
+  if (pts.length < 3) return [shape.xM + shape.wM / 2, shape.yM + shape.hM / 2];
+
+  // Geometric centroid via signed area
+  let area2 = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    const cross = x1 * y2 - x2 * y1;
+    area2 += cross;
+    cx += (x1 + x2) * cross;
+    cy += (y1 + y2) * cross;
+  }
+  if (Math.abs(area2) > 1e-5) {
+    const gx = cx / (3 * area2);
+    const gy = cy / (3 * area2);
+    if (pointInPolygon(gx, gy, pts)) return [round2(gx), round2(gy)];
+  }
+
+  // Fallback for strongly concave L/U shapes: probe grid inside bounding box and pick deepest interior point!
+  const b = polygonBounds(pts);
+  let bestPt: [number, number] = [b.xM + b.wM / 2, b.yM + b.hM / 2];
+  let bestClearance = -1;
+  const distToEdge = (px: number, py: number) => {
+    let minD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[(i + 1) % pts.length];
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const l2 = dx * dx + dy * dy || 1e-9;
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / l2));
+      const d = Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+      if (d < minD) minD = d;
+    }
+    return minD;
+  };
+  for (let r = 1; r <= 7; r++) {
+    for (let c = 1; c <= 7; c++) {
+      const px = b.xM + (b.wM * c) / 8;
+      const py = b.yM + (b.hM * r) / 8;
+      if (pointInPolygon(px, py, pts)) {
+        const d = distToEdge(px, py);
+        if (d > bestClearance) {
+          bestClearance = d;
+          bestPt = [round2(px), round2(py)];
+        }
+      }
+    }
+  }
+  return bestPt;
+}
+
+/** True polygon overlap test so interlocking L-shapes never trigger false overlap warnings! */
+export function polygonsOverlap(a: PolyShapeLike, b: PolyShapeLike): boolean {
+  const ox = Math.min(a.xM + a.wM, b.xM + b.wM) - Math.max(a.xM, b.xM);
+  const oy = Math.min(a.yM + a.hM, b.yM + b.hM) - Math.max(a.yM, b.yM);
+  if (ox <= 0.04 || oy <= 0.04) return false;
+
+  const pA = getShapePolygon(a);
+  const pB = getShapePolygon(b);
+  if (pA.length === 4 && !a.polygon && pB.length === 4 && !b.polygon) return true;
+
+  // Sample inside bounding-box intersection
+  const ix0 = Math.max(a.xM, b.xM);
+  const iy0 = Math.max(a.yM, b.yM);
+  const steps = 6;
+  for (let r = 1; r < steps; r++) {
+    for (let c = 1; c < steps; c++) {
+      const px = ix0 + (ox * c) / steps;
+      const py = iy0 + (oy * r) / steps;
+      if (pointInPolygon(px, py, pA) && pointInPolygon(px, py, pB)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isOrthogonalPolygon(pts: [number, number][]): boolean {
+  if (!pts || pts.length < 3) return true;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i];
+    const [x2, y2] = pts[(i + 1) % pts.length];
+    if (Math.abs(x1 - x2) > 0.04 && Math.abs(y1 - y2) > 0.04) return false;
+  }
+  return true;
+}
+
+export function translatePolygon(pts: [number, number][], dx: number, dy: number): [number, number][] {
+  return pts.map(([x, y]) => [round2(x + dx), round2(y + dy)]);
+}
+
+export function scalePolygonToBox(
+  pts: [number, number][],
+  oldBox: { xM: number; yM: number; wM: number; hM: number },
+  newBox: { xM: number; yM: number; wM: number; hM: number }
+): [number, number][] {
+  const ow = Math.max(0.05, oldBox.wM);
+  const oh = Math.max(0.05, oldBox.hM);
+  return pts.map(([x, y]) => [
+    round2(newBox.xM + ((x - oldBox.xM) / ow) * newBox.wM),
+    round2(newBox.yM + ((y - oldBox.yM) / oh) * newBox.hM),
+  ]);
+}
+
+export function rotatePolygon90(pts: [number, number][]): [number, number][] {
+  const b = polygonBounds(pts);
+  const cx = b.xM + b.wM / 2;
+  const cy = b.yM + b.hM / 2;
+  return pts.map(([x, y]) => [round2(cx - (y - cy)), round2(cy + (x - cx))]);
+}
+
+export function normalizeBlockFromPolygon(block: MassingBlock, pts: [number, number][]): MassingBlock {
+  const clean = pts.map(([x, y]) => [round2(x), round2(y)] as [number, number]);
+  const b = polygonBounds(clean);
+  return {
+    ...block,
+    xM: b.xM,
+    yM: b.yM,
+    wM: b.wM,
+    hM: b.hM,
+    polygon: clean,
+  };
+}
+
+/** 1-Click Preset Custom Shapes (L-Shapes in all 4 orientations, U-Shape, T-Shape, Chamfer, or Rect) */
+export function makePresetPolygon(
+  kind: RoomShapeKind,
+  xM: number,
+  yM: number,
+  wM: number,
+  hM: number,
+  cutRatioX = 0.45,
+  cutRatioY = 0.45
+): [number, number][] | undefined {
+  if (kind === 'rect') return undefined;
+  const x0 = round2(xM);
+  const y0 = round2(yM);
+  const x1 = round2(xM + wM);
+  const y1 = round2(yM + hM);
+  const cw = snapValue(Math.max(0.6, Math.min(wM - 0.75, wM * cutRatioX)), 0.15);
+  const ch = snapValue(Math.max(0.6, Math.min(hM - 0.75, hM * cutRatioY)), 0.15);
+
+  switch (kind) {
+    case 'l_ne': // Cut Top-Right corner
+      return [
+        [x0, y0],
+        [round2(x1 - cw), y0],
+        [round2(x1 - cw), round2(y0 + ch)],
+        [x1, round2(y0 + ch)],
+        [x1, y1],
+        [x0, y1],
+      ];
+    case 'l_nw': // Cut Top-Left corner
+      return [
+        [round2(x0 + cw), y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+        [x0, round2(y0 + ch)],
+        [round2(x0 + cw), round2(y0 + ch)],
+      ];
+    case 'l_se': // Cut Bottom-Right corner
+      return [
+        [x0, y0],
+        [x1, y0],
+        [x1, round2(y1 - ch)],
+        [round2(x1 - cw), round2(y1 - ch)],
+        [round2(x1 - cw), y1],
+        [x0, y1],
+      ];
+    case 'l_sw': // Cut Bottom-Left corner
+      return [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [round2(x0 + cw), y1],
+        [round2(x0 + cw), round2(y1 - ch)],
+        [x0, round2(y1 - ch)],
+      ];
+    case 'u_shape': {
+      const arm = snapValue(Math.max(0.75, Math.min(wM * 0.3, wM / 3)), 0.15);
+      const notchD = snapValue(Math.max(0.6, Math.min(hM - 0.9, hM * 0.45)), 0.15);
+      return [
+        [x0, y0],
+        [round2(x0 + arm), y0],
+        [round2(x0 + arm), round2(y0 + notchD)],
+        [round2(x1 - arm), round2(y0 + notchD)],
+        [round2(x1 - arm), y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+      ];
+    }
+    case 't_shape': {
+      const stem = snapValue(Math.max(0.75, Math.min(wM * 0.25, (wM - 1.0) / 2)), 0.15);
+      const barH = snapValue(Math.max(0.9, Math.min(hM - 0.75, hM * 0.45)), 0.15);
+      return [
+        [x0, y0],
+        [x1, y0],
+        [x1, round2(y0 + barH)],
+        [round2(x1 - stem), round2(y0 + barH)],
+        [round2(x1 - stem), y1],
+        [round2(x0 + stem), y1],
+        [round2(x0 + stem), round2(y0 + barH)],
+        [x0, round2(y0 + barH)],
+      ];
+    }
+    case 'chamfer': {
+      const chf = snapValue(Math.min(wM, hM) * 0.32, 0.15);
+      return [
+        [x0, y0],
+        [round2(x1 - chf), y0],
+        [x1, round2(y0 + chf)],
+        [x1, y1],
+        [x0, y1],
+      ];
+    }
+    default:
+      return [
+        [x0, y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+      ];
+  }
+}
+
+/** Traces the exact outer boundary polygon of a connected set of orthogonal grid cells (e.g., an L-shape of 3 cells!). */
+function traceMergedCellsPolygon(cellList: { xM: number; yM: number; wM: number; hM: number }[]): [number, number][] | undefined {
+  if (cellList.length <= 1) return undefined;
+  const keyPt = (x: number, y: number) => `${round2(x).toFixed(2)},${round2(y).toFixed(2)}`;
+  const edges = new Map<string, { x1: number; y1: number; x2: number; y2: number }>();
+
+  const addDirected = (x1: number, y1: number, x2: number, y2: number) => {
+    const rev = `${keyPt(x2, y2)}->${keyPt(x1, y1)}`;
+    if (edges.has(rev)) {
+      edges.delete(rev); // internal shared seam cancels out!
+    } else {
+      edges.set(`${keyPt(x1, y1)}->${keyPt(x2, y2)}`, { x1: round2(x1), y1: round2(y1), x2: round2(x2), y2: round2(y2) });
+    }
+  };
+
+  for (const c of cellList) {
+    const x1 = round2(c.xM);
+    const y1 = round2(c.yM);
+    const x2 = round2(c.xM + c.wM);
+    const y2 = round2(c.yM + c.hM);
+    addDirected(x1, y1, x2, y1);
+    addDirected(x2, y1, x2, y2);
+    addDirected(x2, y2, x1, y2);
+    addDirected(x1, y2, x1, y1);
+  }
+
+  const byStart = new Map<string, { x1: number; y1: number; x2: number; y2: number }[]>();
+  edges.forEach((e) => {
+    const k = keyPt(e.x1, e.y1);
+    const arr = byStart.get(k) || [];
+    arr.push(e);
+    byStart.set(k, arr);
+  });
+
+  const first = edges.values().next().value as { x1: number; y1: number; x2: number; y2: number } | undefined;
+  if (!first) return undefined;
+
+  const rawLoop: [number, number][] = [[first.x1, first.y1]];
+  let cur = first;
+  const visited = new Set<string>();
+  let guard = 0;
+  while (guard++ < 200) {
+    const ek = `${keyPt(cur.x1, cur.y1)}->${keyPt(cur.x2, cur.y2)}`;
+    visited.add(ek);
+    const nextStartKey = keyPt(cur.x2, cur.y2);
+    if (nextStartKey === keyPt(first.x1, first.y1)) break;
+    rawLoop.push([cur.x2, cur.y2]);
+    const cands = (byStart.get(nextStartKey) || []).filter(
+      (e) => !visited.has(`${keyPt(e.x1, e.y1)}->${keyPt(e.x2, e.y2)}`)
+    );
+    if (!cands.length) return undefined;
+    cur = cands[0];
+  }
+
+  // Simplify collinear mid-points so an L-shape has clean 6 vertices!
+  if (rawLoop.length < 3) return undefined;
+  const simplified: [number, number][] = [];
+  for (let i = 0; i < rawLoop.length; i++) {
+    const prev = rawLoop[(i - 1 + rawLoop.length) % rawLoop.length];
+    const curr = rawLoop[i];
+    const next = rawLoop[(i + 1) % rawLoop.length];
+    const cross = (curr[0] - prev[0]) * (next[1] - curr[1]) - (curr[1] - prev[1]) * (next[0] - curr[0]);
+    if (Math.abs(cross) > 1e-4) {
+      simplified.push(curr);
+    }
+  }
+  return simplified.length >= 3 ? simplified : undefined;
+}
+
 export const snapValue = (v: number, step = 0.15) => (step > 0 ? round2(Math.round(v / step) * step) : round2(v));
 
 export function wallLength(w: WallSegment): number {
@@ -307,6 +693,10 @@ export function buildRoomsAndWallsFromGrid(
     const maxX = Math.max(...cellList.map((c) => c.xM + c.wM));
     const minY = Math.min(...cellList.map((c) => c.yM));
     const maxY = Math.max(...cellList.map((c) => c.yM + c.hM));
+    const exactCellSqM = round2(cellList.reduce((s, c) => s + c.wM * c.hM, 0));
+    const bboxSqM = (maxX - minX) * (maxY - minY);
+    const isNonRect = Math.abs(exactCellSqM - bboxSqM) > 0.08;
+    const tracedPoly = isNonRect ? traceMergedCellsPolygon(cellList) : undefined;
     planRooms.push({
       id: room.id,
       number: room.number,
@@ -317,6 +707,9 @@ export function buildRoomsAndWallsFromGrid(
       yM: round2(minY),
       wM: round2(maxX - minX),
       hM: round2(maxY - minY),
+      polygon: tracedPoly,
+      shapeKind: tracedPoly ? 'custom' : 'rect',
+      exactAreaSqM: exactCellSqM,
       floorFinish: DEFAULT_FINISH_BY_CAT[room.category] || 'vitrified',
       levelM: room.category === 'courtyard' ? 0.38 : room.category === 'toilet' ? 0.42 : room.category === 'car_porch' ? 0.15 : room.category === 'sitout' ? 0.3 : 0.45,
       showFurniture: room.category !== 'foyer' && room.category !== 'car_porch',
@@ -436,7 +829,9 @@ export function autoPlaceOpeningsOnWalls(
 
   const findRoomAt = (px: number, py: number): PlanRoomZone | null => {
     for (const r of cad.rooms) {
-      if (px >= r.xM + 0.02 && px <= r.xM + r.wM - 0.02 && py >= r.yM + 0.02 && py <= r.yM + r.hM - 0.02) {
+      if (r.polygon && r.polygon.length >= 3) {
+        if (pointInPolygon(px, py, r.polygon)) return r;
+      } else if (px >= r.xM + 0.02 && px <= r.xM + r.wM - 0.02 && py >= r.yM + 0.02 && py <= r.yM + r.hM - 0.02) {
         return r;
       }
     }
@@ -630,7 +1025,7 @@ export function getCADMetrics(cad: CADFloorPlan) {
   const grossWallSqM = (extWallM + cavWallM + intWallM) * 3.0 + lowWallM * 0.45;
   const netWallSqM = Math.max(0, grossWallSqM - openingAreaSqM);
 
-  const carpetSqM = cad.rooms.reduce((s, r) => s + r.wM * r.hM, 0);
+  const carpetSqM = cad.rooms.reduce((s, r) => s + getShapeAreaSqM(r), 0);
   const carpetSqFt = Math.round(carpetSqM * 10.7639);
   const estBuiltUpSqFt = Math.round(carpetSqFt * 1.12);
 
@@ -820,7 +1215,7 @@ export function getClientTargetSummary(
   const cadZoneTotals = emptyZones();
   let cadCarpetSqM = 0;
   for (const r of cad.rooms) {
-    const aM = Math.max(0, r.wM * r.hM);
+    const aM = getShapeAreaSqM(r);
     cadCarpetSqM += aM;
     cadZoneTotals[r.zone] = (cadZoneTotals[r.zone] || 0) + Math.round(aM * SQFT_PER_SQM);
   }
@@ -980,13 +1375,24 @@ export function relaxMassingOverlaps(
   houseH: number,
   iterations = 35
 ): MassingBlock[] {
-  const list = blocks.map((b) => ({ ...b }));
+  const list = blocks.map((b) => ({
+    ...b,
+    polygon: b.polygon ? b.polygon.map(([x, y]) => [x, y] as [number, number]) : undefined,
+  }));
+  const shiftBlock = (blk: MassingBlock, dx: number, dy: number) => {
+    blk.xM += dx;
+    blk.yM += dy;
+    if (blk.polygon) {
+      blk.polygon = blk.polygon.map(([x, y]) => [x + dx, y + dy]);
+    }
+  };
   for (let iter = 0; iter < iterations; iter++) {
     let moved = false;
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
         const a = list[i];
         const b = list[j];
+        if (!polygonsOverlap(a, b)) continue;
         const ox = Math.min(a.xM + a.wM, b.xM + b.wM) - Math.max(a.xM, b.xM);
         const oy = Math.min(a.yM + a.hM, b.yM + b.hM) - Math.max(a.yM, b.yM);
         if (ox > 0.04 && oy > 0.04) {
@@ -994,32 +1400,40 @@ export function relaxMassingOverlaps(
           if (ox < oy) {
             const dir = a.xM + a.wM / 2 <= b.xM + b.wM / 2 ? -1 : 1;
             const shift = ox * 0.52;
-            if (!a.locked) a.xM += dir * shift;
-            if (!b.locked) b.xM -= dir * shift;
+            if (!a.locked) shiftBlock(a, dir * shift, 0);
+            if (!b.locked) shiftBlock(b, -dir * shift, 0);
           } else {
             const dir = a.yM + a.hM / 2 <= b.yM + b.hM / 2 ? -1 : 1;
             const shift = oy * 0.52;
-            if (!a.locked) a.yM += dir * shift;
-            if (!b.locked) b.yM -= dir * shift;
+            if (!a.locked) shiftBlock(a, 0, dir * shift);
+            if (!b.locked) shiftBlock(b, 0, -dir * shift);
           }
         }
       }
     }
     for (const b of list) {
       if (b.locked) continue;
-      b.xM = Math.max(0, Math.min(Math.max(0, houseW - b.wM), b.xM));
-      b.yM = Math.max(0, Math.min(Math.max(0, houseH - b.hM), b.yM));
+      const nx = Math.max(0, Math.min(Math.max(0, houseW - b.wM), b.xM));
+      const ny = Math.max(0, Math.min(Math.max(0, houseH - b.hM), b.yM));
+      shiftBlock(b, nx - b.xM, ny - b.yM);
     }
     if (!moved) break;
   }
 
-  return list.map((b) => ({
-    ...b,
-    xM: snapValue(b.xM, 0.15),
-    yM: snapValue(b.yM, 0.15),
-    wM: round2(Math.max(0.9, b.wM)),
-    hM: round2(Math.max(0.9, b.hM)),
-  }));
+  return list.map((b) => {
+    const sx = snapValue(b.xM, 0.15);
+    const sy = snapValue(b.yM, 0.15);
+    const dx = sx - b.xM;
+    const dy = sy - b.yM;
+    return {
+      ...b,
+      xM: sx,
+      yM: sy,
+      wM: round2(Math.max(0.9, b.wM)),
+      hM: round2(Math.max(0.9, b.hM)),
+      polygon: b.polygon ? translatePolygon(b.polygon, dx, dy) : undefined,
+    };
+  });
 }
 
 /**
@@ -1061,11 +1475,15 @@ export function alignMassingEdgesFlush(
     return round2(best);
   };
 
-  const xLines = clusterAxis(blocks.flatMap((b) => [b.xM, b.xM + b.wM]), houseW);
-  const yLines = clusterAxis(blocks.flatMap((b) => [b.yM, b.yM + b.hM]), houseH);
+  const xLines = clusterAxis(blocks.flatMap((b) => getShapePolygon(b).map((p) => p[0])), houseW);
+  const yLines = clusterAxis(blocks.flatMap((b) => getShapePolygon(b).map((p) => p[1])), houseH);
 
   return blocks.map((b) => {
     if (b.locked) return b;
+    if (b.polygon && b.polygon.length >= 3) {
+      const snappedPts = b.polygon.map(([px, py]) => [snapToNearest(px, xLines), snapToNearest(py, yLines)] as [number, number]);
+      return normalizeBlockFromPolygon(b, snappedPts);
+    }
     const x1 = snapToNearest(b.xM, xLines);
     const x2 = snapToNearest(b.xM + b.wM, xLines);
     const y1 = snapToNearest(b.yM, yLines);
@@ -1109,8 +1527,9 @@ export function createGridFromMassing(
     return out;
   };
 
-  const rawX = mergeCoords([0, houseW, ...massing.flatMap((b) => [b.xM, b.xM + b.wM])], 0.22);
-  const rawY = mergeCoords([0, houseH, ...massing.flatMap((b) => [b.yM, b.yM + b.hM])], 0.22);
+  // Extract ALL polygon vertex coordinates so L-shape / U-shape / T-shape inner steps become exact grid lines!
+  const rawX = mergeCoords([0, houseW, ...massing.flatMap((b) => getShapePolygon(b).map((p) => p[0]))], 0.22);
+  const rawY = mergeCoords([0, houseH, ...massing.flatMap((b) => getShapePolygon(b).map((p) => p[1]))], 0.22);
 
   const now = Date.now();
   const { gridsX, gridsY } = relabelGrids(
@@ -1118,16 +1537,17 @@ export function createGridFromMassing(
     rawY.map((pos, i) => ({ id: `gy-${i}-${now}`, label: `${i + 1}`, axis: 'y' as const, posM: pos }))
   );
 
-  // Map every grid cell directly to the Stage 03 rectangle containing its midpoint!
+  // Map every grid cell using true point-in-polygon so L-shape cutout corners stay EMPTY!
   const cellAssignments: Record<string, string | null> = {};
   for (let iy = 0; iy < gridsY.length - 1; iy++) {
     for (let ix = 0; ix < gridsX.length - 1; ix++) {
       const cx = (gridsX[ix].posM + gridsX[ix + 1].posM) / 2;
       const cy = (gridsY[iy].posM + gridsY[iy + 1].posM) / 2;
       const key = `${gridsX[ix].id}::${gridsY[iy].id}`;
-      const owner = massing.find(
-        (b) => cx >= b.xM - 0.02 && cx <= b.xM + b.wM + 0.02 && cy >= b.yM - 0.02 && cy <= b.yM + b.hM + 0.02
-      );
+      const owner = massing.find((b) => {
+        if (b.polygon && b.polygon.length >= 3) return pointInPolygon(cx, cy, b.polygon);
+        return cx >= b.xM - 0.02 && cx <= b.xM + b.wM + 0.02 && cy >= b.yM - 0.02 && cy <= b.yM + b.hM + 0.02;
+      });
       cellAssignments[key] = owner ? owner.roomId : null;
     }
   }
@@ -1163,6 +1583,121 @@ export function createGridFromMassing(
  * Guarantees valid PlanRoomZone[] for Stage 05 labels, textures, Area Statement, and Auto-Arrange Furniture —
  * even when the user drew walls manually with Draw Wall / Toggle Wall instead of clicking Build Walls from Grid!
  */
+
+/**
+ * Builds exact CAD walls, columns, rooms (preserving exact custom/angled polygons!), and smart openings
+ * directly from Stage 03 custom polygons — supports angled chamfers, diagonals, L/U/T/any polygon!
+ */
+export function buildCADDirectlyFromMassing(
+  site: SiteConfig,
+  rooms: RoomNode[],
+  matrix: Record<string, MatrixRelation>,
+  massing: MassingBlock[],
+  existingTrees?: LandscapeTree[]
+): CADFloorPlan {
+  const baseGrid = createGridFromMassing(site, rooms, massing, existingTrees);
+  const planRooms: PlanRoomZone[] = [];
+
+  for (const b of massing) {
+    const r = rooms.find((rm) => rm.id === b.roomId);
+    if (!r) continue;
+    const pts = b.polygon && b.polygon.length >= 3 ? b.polygon : undefined;
+    planRooms.push({
+      id: r.id,
+      number: r.number,
+      name: r.name,
+      category: r.category,
+      zone: r.zone,
+      xM: round2(b.xM),
+      yM: round2(b.yM),
+      wM: round2(b.wM),
+      hM: round2(b.hM),
+      polygon: pts,
+      shapeKind: b.shapeKind || (pts ? 'custom' : 'rect'),
+      exactAreaSqM: round2(getShapeAreaSqM(b)),
+      floorFinish: DEFAULT_FINISH_BY_CAT[r.category] || 'vitrified',
+      levelM: r.category === 'courtyard' ? 0.38 : r.category === 'toilet' ? 0.42 : r.category === 'car_porch' ? 0.15 : r.category === 'sitout' ? 0.3 : 0.45,
+      showFurniture: r.category !== 'foyer' && r.category !== 'car_porch',
+    });
+  }
+
+  // Deduplicate shared edges between adjacent polygons so walls never double up!
+  const edgeMap = new Map<string, { x1: number; y1: number; x2: number; y2: number; count: number; roomCat: RoomCategory }>();
+  const ptKey = (x: number, y: number) => `${round2(x).toFixed(2)},${round2(y).toFixed(2)}`;
+
+  for (const r of planRooms) {
+    const pts = getShapePolygon(r);
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[(i + 1) % pts.length];
+      if (Math.hypot(x2 - x1, y2 - y1) < 0.1) continue;
+      const kA = ptKey(x1, y1);
+      const kB = ptKey(x2, y2);
+      const key = kA < kB ? `${kA}|${kB}` : `${kB}|${kA}`;
+      const existing = edgeMap.get(key);
+      if (existing) existing.count += 1;
+      else edgeMap.set(key, { x1: round2(x1), y1: round2(y1), x2: round2(x2), y2: round2(y2), count: 1, roomCat: r.category });
+    }
+  }
+
+  const walls: WallSegment[] = [];
+  let wNum = 1;
+  const findRoomAt = (px: number, py: number) =>
+    planRooms.find((r) => pointInPolygon(px, py, getShapePolygon(r))) || null;
+
+  edgeMap.forEach((e) => {
+    const len = Math.hypot(e.x2 - e.x1, e.y2 - e.y1) || 1;
+    const mx = (e.x1 + e.x2) / 2;
+    const my = (e.y1 + e.y2) / 2;
+    const nx = -(e.y2 - e.y1) / len;
+    const ny = (e.x2 - e.x1) / len;
+    const rA = findRoomAt(mx + nx * 0.2, my + ny * 0.2);
+    const rB = findRoomAt(mx - nx * 0.2, my - ny * 0.2);
+    const isExterior = e.count === 1 && (!rA || !rB);
+    const isLow = (isExterior && (e.roomCat === 'car_porch' || e.roomCat === 'sitout')) || rA?.category === 'courtyard' || rB?.category === 'courtyard';
+    const type: WallSegment['type'] = isLow ? 'low' : isExterior ? 'exterior' : 'interior';
+    walls.push({
+      id: `pw-${wNum++}`,
+      x1: e.x1,
+      y1: e.y1,
+      x2: e.x2,
+      y2: e.y2,
+      thicknessM: type === 'exterior' ? 0.23 : 0.115,
+      heightM: type === 'low' ? 0.45 : 3.0,
+      type,
+      material: type === 'exterior' ? 'laterite' : 'brick',
+    });
+  });
+
+  // Place RCC columns at unique polygon corners on exterior walls
+  const colPts = new Map<string, [number, number]>();
+  walls
+    .filter((w) => w.type === 'exterior')
+    .forEach((w) => {
+      colPts.set(ptKey(w.x1, w.y1), [w.x1, w.y1]);
+      colPts.set(ptKey(w.x2, w.y2), [w.x2, w.y2]);
+    });
+  const columns: StructuralColumn[] = Array.from(colPts.values()).map(([xM, yM], idx) => ({
+    id: `pcol-${idx + 1}`,
+    label: `C${idx + 1}`,
+    xM,
+    yM,
+    wM: 0.23,
+    dM: 0.3,
+    shape: 'rect',
+  }));
+
+  const draftCad: CADFloorPlan = {
+    ...baseGrid,
+    walls,
+    columns,
+    rooms: planRooms,
+    openings: [],
+  };
+  const openings = autoPlaceOpeningsOnWalls(site, rooms, matrix, draftCad);
+  return { ...draftCad, openings };
+}
+
 export function derivePlanRoomsForCAD(
   site: SiteConfig,
   rooms: RoomNode[],
@@ -1187,6 +1722,9 @@ export function derivePlanRoomsForCAD(
         yM: round2(b.yM),
         wM: round2(Math.max(0.8, b.wM)),
         hM: round2(Math.max(0.8, b.hM)),
+        polygon: b.polygon,
+        shapeKind: b.shapeKind,
+        exactAreaSqM: round2(getShapeAreaSqM(b)),
         floorFinish: DEFAULT_FINISH_BY_CAT[r.category] || 'vitrified',
         levelM: r.category === 'courtyard' ? 0.38 : r.category === 'toilet' ? 0.42 : r.category === 'car_porch' ? 0.15 : r.category === 'sitout' ? 0.3 : 0.45,
         showFurniture: true,
@@ -1243,6 +1781,7 @@ export interface GroundRoomRef {
   yM: number;
   wM: number;
   hM: number;
+  polygon?: [number, number][];
   sqFt: number;
 }
 
@@ -1288,7 +1827,8 @@ export function extractGroundFloorRefs(groundFloor?: FloorDesignData): GroundFlo
       yM: round2(r.yM),
       wM: round2(r.wM),
       hM: round2(r.hM),
-      sqFt: Math.round(r.wM * r.hM * SQFT_PER_SQM),
+      polygon: r.polygon,
+      sqFt: getShapeAreaSqFt(r),
     }));
   } else if (groundFloor.massing && groundFloor.massing.length > 0) {
     rooms = groundFloor.massing
@@ -1304,7 +1844,8 @@ export function extractGroundFloorRefs(groundFloor?: FloorDesignData): GroundFlo
           yM: round2(b.yM),
           wM: round2(b.wM),
           hM: round2(b.hM),
-          sqFt: Math.round(b.wM * b.hM * SQFT_PER_SQM),
+          polygon: b.polygon,
+          sqFt: getShapeAreaSqFt(b),
         };
       })
       .filter((x): x is GroundRoomRef => Boolean(x));
@@ -1339,7 +1880,7 @@ export function extractGroundFloorRefs(groundFloor?: FloorDesignData): GroundFlo
         }
       : null;
 
-  const carpetSqFt = Math.round(rooms.reduce((s, r) => s + r.wM * r.hM, 0) * SQFT_PER_SQM);
+  const carpetSqFt = rooms.reduce((s, r) => s + r.sqFt, 0);
   const wallSqFt =
     walls.length > 0
       ? Math.round(walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92 * SQFT_PER_SQM)

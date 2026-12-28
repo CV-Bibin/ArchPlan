@@ -13,7 +13,7 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { ProjectState, StageId } from '../types/architecture';
-import { SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
+import { getShapeAreaSqM, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
 
 export interface FirebaseConfigValues {
   apiKey: string;
@@ -157,12 +157,16 @@ function stripUndefined<T>(val: T): T {
 }
 
 function estimateTotalBuiltUp(project: ProjectState): number {
-  const calc = (cadRooms: { wM: number; hM: number }[], massing: { wM: number; hM: number }[], rooms: { targetSqFt: number }[]) => {
+  const calc = (
+    cadRooms: { xM: number; yM: number; wM: number; hM: number; polygon?: [number, number][]; exactAreaSqM?: number }[],
+    massing: { xM: number; yM: number; wM: number; hM: number; polygon?: [number, number][] }[],
+    rooms: { targetSqFt: number }[]
+  ) => {
     if (cadRooms.length) {
-      return Math.round(cadRooms.reduce((s, r) => s + r.wM * r.hM, 0) * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
+      return Math.round(cadRooms.reduce((s, r) => s + getShapeAreaSqM(r), 0) * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
     }
     if (massing.length) {
-      return Math.round(massing.reduce((s, b) => s + b.wM * b.hM, 0) * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
+      return Math.round(massing.reduce((s, b) => s + getShapeAreaSqM(b), 0) * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
     }
     return Math.round(rooms.reduce((s, r) => s + (r.targetSqFt || 0), 0) * WALL_ALLOWANCE_FACTOR);
   };

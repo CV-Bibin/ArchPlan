@@ -7,10 +7,10 @@ import {
   WallSegment,
 } from '../types/architecture';
 import { computeStaircaseGeometry } from '../utils/staircaseEngine';
-import { fmtDim, wallLength } from '../utils/cadCompiler';
+import { fmtDim, getShapePolygon, wallLength } from '../utils/cadCompiler';
 
 interface Isometric3DPlanSVGProps {
- svgRef: React.Ref<SVGSVGElement>;
+  svgRef: React.Ref<SVGSVGElement>;
   site: SiteConfig;
   cad: CADFloorPlan;
   rooms: PlanRoomZone[];
@@ -464,17 +464,13 @@ export const Isometric3DPlanSVG: React.FC<Isometric3DPlanSVGProps> = ({
         );
       })()}
 
-      {/* Per-Room Custom Textured 3D Floor Slabs (honors EVERY user wood/tile/color override!) */}
+      {/* Per-Room Custom Textured 3D Floor Slabs (honors L-Shapes, Custom Polygons & Color Overrides!) */}
       {rooms.map((r) => {
         const cfg = FLOOR_3D_BASE[r.floorFinish] || FLOOR_3D_BASE.vitrified;
         const fillCol = r.floorColor || cfg.fill;
         const lineCol = r.floorColor ? darkenHex(r.floorColor, 0.82) : cfg.line;
-        const corners = [
-          proj(r.xM, r.yM, 0.01),
-          proj(r.xM + r.wM, r.yM, 0.01),
-          proj(r.xM + r.wM, r.yM + r.hM, 0.01),
-          proj(r.xM, r.yM + r.hM, 0.01),
-        ];
+        const polyPts = getShapePolygon(r);
+        const corners = polyPts.map(([px, py]) => proj(px, py, 0.01));
 
         // Plank / tile surface lines projected in isometric space
         const lines: React.ReactNode[] = [];
@@ -508,10 +504,16 @@ export const Isometric3DPlanSVG: React.FC<Isometric3DPlanSVGProps> = ({
           }
         }
 
+        const clipId = `iso-clip-${r.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
         return (
           <g key={`f3-${r.id}`}>
+            <defs>
+              <clipPath id={clipId}>
+                <polygon points={ptsStr(corners)} />
+              </clipPath>
+            </defs>
             <polygon points={ptsStr(corners)} fill={fillCol} stroke="#cbd5e1" strokeWidth="0.5" />
-            {lines}
+            <g clipPath={`url(#${clipId})`}>{lines}</g>
           </g>
         );
       })}

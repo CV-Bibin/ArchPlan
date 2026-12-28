@@ -52,6 +52,7 @@ import { NorthCompassSVG } from './NorthCompassSVG';
 interface BubbleStudioStepProps {
   project: ProjectState;
   setProject: React.Dispatch<React.SetStateAction<ProjectState>>;
+  setProjectSilent?: React.Dispatch<React.SetStateAction<ProjectState>>;
   onOptimizeAI: () => void;
   aiLoading: boolean;
   onProceedToMassing: () => void;
@@ -67,6 +68,7 @@ const CH = 620;
 export const BubbleStudioStep: React.FC<BubbleStudioStepProps> = ({
   project,
   setProject,
+  setProjectSilent,
   onOptimizeAI,
   aiLoading,
   onProceedToMassing,
@@ -198,8 +200,9 @@ export const BubbleStudioStep: React.FC<BubbleStudioStepProps> = ({
     if (physics === 'freehand') return;
     let raf = 0;
 
+    const applyPhysics = setProjectSilent || setProject;
     const step = () => {
-      setProject((prev) => {
+      applyPhysics((prev) => {
         const list = prev.rooms.map((r) => ({ ...r, vx: r.vx || 0, vy: r.vy || 0 }));
         let changed = false;
 
@@ -298,7 +301,7 @@ export const BubbleStudioStep: React.FC<BubbleStudioStepProps> = ({
 
     raf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf);
-  }, [physics, constrained, draggingId, boxX, boxY, boxW, boxH, setProject]);
+  }, [physics, constrained, draggingId, boxX, boxY, boxW, boxH, setProject, setProjectSilent]);
 
   const handleCanvasPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (tool === 'pen' || tool === 'marker') {

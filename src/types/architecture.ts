@@ -108,12 +108,25 @@ export type StageId = 1 | 2 | 3 | 4 | 5;
 
 // ---------------- STAGE 3: PROPORTIONAL RECTANGULAR MASSING ----------------
 
+export type RoomShapeKind =
+  | 'rect'
+  | 'l_ne'
+  | 'l_nw'
+  | 'l_se'
+  | 'l_sw'
+  | 'u_shape'
+  | 't_shape'
+  | 'chamfer'
+  | 'custom';
+
 export interface MassingBlock {
   roomId: string;
-  xM: number; // top-left X in meters inside house envelope
-  yM: number; // top-left Y in meters inside house envelope
-  wM: number; // width in meters
-  hM: number; // depth/height in meters
+  xM: number; // bounding-box top-left X in meters
+  yM: number; // bounding-box top-left Y in meters
+  wM: number; // bounding-box width in meters
+  hM: number; // bounding-box depth/height in meters
+  polygon?: [number, number][]; // optional custom polygon vertices [[x,y], ...] for L-shape / U-shape / T-shape / angled / custom shapes
+  shapeKind?: RoomShapeKind;
   lockArea?: boolean;
   locked?: boolean;
 }
@@ -198,6 +211,9 @@ export interface PlanRoomZone {
   yM: number;
   wM: number;
   hM: number;
+  polygon?: [number, number][]; // exact polygon vertices for L-shape / custom room shapes
+  shapeKind?: RoomShapeKind;
+  exactAreaSqM?: number; // exact non-bounding-box area (e.g. merged L-shaped grid bays)
   floorFinish: FloorFinish;
   floorColor?: string; // Custom per-room floor tint/color override
   floorRotate?: 0 | 90; // Plank/tile grain orientation (0° horizontal, 90° vertical)

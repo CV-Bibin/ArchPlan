@@ -18,6 +18,8 @@ import {
   Save,
   Cloud,
   Database,
+  Undo2,
+  Redo2,
 } from 'lucide-react';
 import { AIConfig, FloorLevel, StageId } from '../types/architecture';
 
@@ -35,6 +37,12 @@ interface HeaderProps {
   onOpenAISettings: () => void;
   onToggleCopilot: () => void;
   copilotOpen: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  onUndo: () => void;
+  onRedo: () => void;
   onNewBlank: () => void;
   onLoadSample: () => void;
   firebaseConfigured: boolean;
@@ -67,6 +75,12 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenAISettings,
   onToggleCopilot,
   copilotOpen,
+  canUndo,
+  canRedo,
+  undoCount,
+  redoCount,
+  onUndo,
+  onRedo,
   onNewBlank,
   onLoadSample,
   firebaseConfigured,
@@ -148,8 +162,26 @@ export const Header: React.FC<HeaderProps> = ({
           })}
         </nav>
 
-        {/* Right: Studio File & AI Tools */}
+        {/* Right: Global Undo/Redo, Studio File & AI Tools */}
         <div className="flex items-center gap-1">
+          <button
+            onClick={onUndo}
+            disabled={!canUndo}
+            className="rounded border border-slate-300 bg-white p-1 text-slate-700 hover:bg-slate-100 disabled:opacity-35"
+            title={`Undo (Ctrl+Z)${undoCount ? ` — ${undoCount} steps` : ''}`}
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={onRedo}
+            disabled={!canRedo}
+            className="rounded border border-slate-300 bg-white p-1 text-slate-700 hover:bg-slate-100 disabled:opacity-35"
+            title={`Redo (Ctrl+Y)${redoCount ? ` — ${redoCount} steps` : ''}`}
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-slate-200" />
           <button
             onClick={onQuickSaveProject}
             disabled={savingProject}

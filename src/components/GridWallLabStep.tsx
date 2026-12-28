@@ -53,6 +53,10 @@ import {
   getAreaStatus,
   getCADMetrics,
   getClientTargetSummary,
+  getShapeAreaSqFt,
+  getShapeAreaSqM,
+  getShapePolygon,
+  polygonCentroid,
   SQFT_PER_SQM,
   pointToSegmentDist,
   relabelGrids,
@@ -72,6 +76,10 @@ import { autoPopulateFurnitureForCAD, fitPlotAndLandscapeToCAD } from '../utils/
 interface GridWallLabStepProps {
   project: ProjectState;
   setProject: React.Dispatch<React.SetStateAction<ProjectState>>;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onBackToMassing: () => void;
   onNext: () => void;
   groundOverlayWalls?: WallSegment[];
@@ -121,6 +129,10 @@ interface GridSegmentHit {
 export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
   project,
   setProject,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onBackToMassing,
   onNext,
   groundOverlayWalls = [],
@@ -166,13 +178,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
     | null
   >(null);
 
-  // Refs for clean single-step Undo on drag
-  const dragBeforeRef = useRef<CADFloorPlan | null>(null);
   const prevGridPosRef = useRef<number>(0);
-
-  // Undo / Redo stack
-  const [past, setPast] = useState<CADFloorPlan[]>([]);
-  const [future, setFuture] = useState<CADFloorPlan[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -263,31 +269,11 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
   }, [tool, wallStart, typedLength, cursorM, ortho, wallPresetIdx]);
 
   const commitCAD = (updater: (prev: CADFloorPlan) => CADFloorPlan) => {
-    setPast((p) => [...p.slice(-29), cad]);
-    setFuture([]);
     setProject((prev) => ({ ...prev, cad: updater(prev.cad) }));
   };
 
   const silentUpdateCAD = (updater: (prev: CADFloorPlan) => CADFloorPlan) => {
     setProject((prev) => ({ ...prev, cad: updater(prev.cad) }));
-  };
-
-  const undo = () => {
-    if (!past.length) return;
-    const last = past[past.length - 1];
-    setPast((p) => p.slice(0, -1));
-    setFuture((f) => [cad, ...f.slice(0, 29)]);
-    setProject((prev) => ({ ...prev, cad: last }));
-    setSelection(null);
-  };
-
-  const redo = () => {
-    if (!future.length) return;
-    const next = future[0];
-    setFuture((f) => f.slice(1));
-    setPast((p) => [...p, cad]);
-    setProject((prev) => ({ ...prev, cad: next }));
-    setSelection(null);
   };
 
   const houseW = Math.max(4.5, site.houseWidthM || 10);
@@ -475,8 +461,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
       legendPos: fit.legendPos,
       labelOffsets: {},
     };
-    setPast((p) => [...p.slice(-29), cad]);
-    setFuture([]);
     setProject((prev) => ({
       ...prev,
       site: { ...prev.site, plotCorners: fit.plotCorners },
@@ -867,11 +851,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
   };
 
   const handlePointerUp = () => {
-    if (dragState && dragBeforeRef.current) {
-      setPast((p) => [...p.slice(-29), dragBeforeRef.current!]);
-      setFuture([]);
-    }
-    dragBeforeRef.current = null;
     setPanning(null);
     setDragState(null);
   };
@@ -1047,10 +1026,10 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1 text-[11px]">
-            <button onClick={undo} disabled={!past.length} className="rounded border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-35" title="Undo">
+            <button onClick={() => { onUndo(); setSelection(null); }} disabled={!canUndo} className="rounded border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-35" title="Undo (Ctrl+Z)">
               <Undo2 className="h-3.5 w-3.5" />
             </button>
-            <button onClick={redo} disabled={!future.length} className="rounded border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-35" title="Redo">
+            <button onClick={() => { onRedo(); setSelection(null); }} disabled={!canRedo} className="rounded border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-35" title="Redo (Ctrl+Y)">
               <Redo2 className="h-3.5 w-3.5" />
             </button>
             <button onClick={() => setZoom((z) => Math.min(3, round2(z + 0.2)))} className="rounded border border-slate-300 p-1.5 text-slate-600"><ZoomIn className="h-3.5 w-3.5" /></button>
@@ -1315,9 +1294,12 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                 );
               })}
 
-            {/* 2. BUILT ROOM ZONES (slightly crisper tint once walls are built) */}
+            {/* 2. BUILT ROOM ZONES (Supports L-Shapes & Custom Polygons with Exact Shoelace Area!) */}
             {cad.rooms.map((r) => {
               const isSel = selection?.kind === 'room' && selection.id === r.id;
+              const polyStr = getShapePolygon(r).map(([x, y]) => `${(x * pxPerM).toFixed(1)},${(y * pxPerM).toFixed(1)}`).join(' ');
+              const [cxM, cyM] = polygonCentroid(r);
+              const exactSf = getShapeAreaSqFt(r);
               return (
                 <g
                   key={`rm-${r.id}`}
@@ -1327,11 +1309,8 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                     setSelection({ kind: 'room', id: r.id });
                   }}
                 >
-                  <rect
-                    x={r.xM * pxPerM}
-                    y={r.yM * pxPerM}
-                    width={r.wM * pxPerM}
-                    height={r.hM * pxPerM}
+                  <polygon
+                    points={polyStr}
                     fill="transparent"
                     stroke={isSel ? '#0284c7' : 'none'}
                     strokeWidth="2.5"
@@ -1339,8 +1318,8 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   {!showBubbles && (
                     <>
                       <text
-                        x={(r.xM + r.wM / 2) * pxPerM}
-                        y={(r.yM + r.hM / 2) * pxPerM - 2}
+                        x={cxM * pxPerM}
+                        y={cyM * pxPerM - 2}
                         textAnchor="middle"
                         fill="#1e293b"
                         fontSize="9.5"
@@ -1350,15 +1329,15 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                         {r.number}. {r.name}
                       </text>
                       <text
-                        x={(r.xM + r.wM / 2) * pxPerM}
-                        y={(r.yM + r.hM / 2) * pxPerM + 9}
+                        x={cxM * pxPerM}
+                        y={cyM * pxPerM + 9}
                         textAnchor="middle"
                         fill="#64748b"
                         fontSize="8"
                         fontFamily="monospace"
                         className="pointer-events-none"
                       >
-                        {fmtDim(r.wM, unit)} × {fmtDim(r.hM, unit)} • {Math.round(r.wM * r.hM * SQFT_PER_SQM)} sf
+                        {r.polygon && r.polygon.length > 4 ? `${getShapeAreaSqM(r).toFixed(2)} m²` : `${fmtDim(r.wM, unit)} × ${fmtDim(r.hM, unit)}`} • {exactSf} sf
                       </text>
                     </>
                   )}
@@ -1366,20 +1345,19 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
               );
             })}
 
-            {/* 2B. STAGE 03 RECTANGULAR MASSING TRACE UNDERLAY */}
+            {/* 2B. STAGE 03 CUSTOM SHAPE MASSING TRACE UNDERLAY */}
             {showMassingTrace && massing.length > 0 && (
               <g opacity={Math.max(0.28, bubbleOpacity)} className="pointer-events-none">
                 {massing.map((b) => {
                   const r = rooms.find((rm) => rm.id === b.roomId);
                   if (!r) return null;
                   const zm = ZONE_META[r.zone];
+                  const polyStr = getShapePolygon(b).map(([x, y]) => `${(x * pxPerM).toFixed(1)},${(y * pxPerM).toFixed(1)}`).join(' ');
+                  const [cxM, cyM] = polygonCentroid(b);
                   return (
                     <g key={`mt-${b.roomId}`}>
-                      <rect
-                        x={b.xM * pxPerM}
-                        y={b.yM * pxPerM}
-                        width={b.wM * pxPerM}
-                        height={b.hM * pxPerM}
+                      <polygon
+                        points={polyStr}
                         fill={zm.bubbleFill}
                         fillOpacity="0.45"
                         stroke={zm.bubbleStroke}
@@ -1387,8 +1365,8 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                         strokeDasharray="4 3"
                       />
                       <text
-                        x={(b.xM + b.wM / 2) * pxPerM}
-                        y={(b.yM + b.hM / 2) * pxPerM + 3}
+                        x={cxM * pxPerM}
+                        y={cyM * pxPerM + 3}
                         textAnchor="middle"
                         fill="#0f172a"
                         fontSize="8.5"
@@ -1476,7 +1454,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                     onPointerDown={(e) => {
                       if (tool !== 'select') return;
                       e.stopPropagation();
-                      dragBeforeRef.current = cad;
                       prevGridPosRef.current = g.posM;
                       setSelection({ kind: 'grid', id: g.id });
                       setDragState({ kind: 'grid', id: g.id, axis: 'x' });
@@ -1488,7 +1465,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                     className="cursor-ew-resize"
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      dragBeforeRef.current = cad;
                       prevGridPosRef.current = g.posM;
                       setSelection({ kind: 'grid', id: g.id });
                       setDragState({ kind: 'grid', id: g.id, axis: 'x' });
@@ -1537,7 +1513,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                     onPointerDown={(e) => {
                       if (tool !== 'select') return;
                       e.stopPropagation();
-                      dragBeforeRef.current = cad;
                       prevGridPosRef.current = g.posM;
                       setSelection({ kind: 'grid', id: g.id });
                       setDragState({ kind: 'grid', id: g.id, axis: 'y' });
@@ -1548,7 +1523,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                     className="cursor-ns-resize"
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      dragBeforeRef.current = cad;
                       prevGridPosRef.current = g.posM;
                       setSelection({ kind: 'grid', id: g.id });
                       setDragState({ kind: 'grid', id: g.id, axis: 'y' });
@@ -1639,7 +1613,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                         className="cursor-move"
                         onPointerDown={(e) => {
                           e.stopPropagation();
-                          dragBeforeRef.current = cad;
                           setDragState({ kind: 'wallEnd', id: w.id, end: 1 });
                         }}
                       />
@@ -1653,7 +1626,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                         className="cursor-move"
                         onPointerDown={(e) => {
                           e.stopPropagation();
-                          dragBeforeRef.current = cad;
                           setDragState({ kind: 'wallEnd', id: w.id, end: 2 });
                         }}
                       />
@@ -1685,7 +1657,6 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   onPointerDown={(e) => {
                     if (tool !== 'select') return;
                     e.stopPropagation();
-                    dragBeforeRef.current = cad;
                     setSelection({ kind: 'opening', id: op.id });
                     setDragState({ kind: 'opening', id: op.id });
                   }}
@@ -1755,12 +1726,10 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   const p = clientToMeters(e);
                   setSelection({ kind: 'stair', id: st.id });
                   if (!st.locked) {
-                    dragBeforeRef.current = cad;
                     setDragState({ kind: 'stairMove', id: st.id, dx: p.xM - st.xM, dy: p.yM - st.yM });
                   }
                 }}
                 onRotateStart={() => {
-                  dragBeforeRef.current = cad;
                   setDragState({ kind: 'stairRotate', id: st.id });
                 }}
               />
@@ -2233,12 +2202,12 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
             <div className="space-y-2 text-xs">
               <div className="font-bold text-slate-900">Room Zone #{selRoom.number}</div>
               {(() => {
-                const actualSf = Math.round(selRoom.wM * selRoom.hM * SQFT_PER_SQM);
+                const actualSf = getShapeAreaSqFt(selRoom);
                 const bubble = rooms.find((rm) => rm.id === selRoom.id);
                 const diff = bubble ? actualSf - bubble.targetSqFt : 0;
                 return (
                   <div className="rounded-lg bg-slate-50 px-2 py-1.5 font-mono text-[11px] text-slate-700">
-                    {fmtDim(selRoom.wM, unit)} × {fmtDim(selRoom.hM, unit)} = <strong>{actualSf} sf</strong> ({(selRoom.wM * selRoom.hM).toFixed(2)} m²)
+                    {fmtDim(selRoom.wM, unit)} × {fmtDim(selRoom.hM, unit)} = <strong>{actualSf} sf</strong> ({getShapeAreaSqM(selRoom).toFixed(2)} m²)
                     {bubble && (
                       <div className={Math.abs(diff) <= 25 ? 'text-emerald-700' : 'text-amber-700'}>
                         vs Target {bubble.targetSqFt} sf ({diff >= 0 ? `+${diff}` : diff} sf)

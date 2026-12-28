@@ -53,6 +53,10 @@ import {
   derivePlanRoomsForCAD,
   fmtDim,
   getCADMetrics,
+  getShapeAreaSqFt,
+  getShapeAreaSqM,
+  getShapePolygon,
+  polygonCentroid,
   SQFT_PER_SQM,
   wallLength,
   wallRectPoints,
@@ -87,6 +91,10 @@ import { createStaircaseFromCatalog, fitStaircaseToRoom } from '../utils/stairca
 interface FinalPlanStepProps {
   project: ProjectState;
   setProject: React.Dispatch<React.SetStateAction<ProjectState>>;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onRunAudit: () => void;
   aiLoading: boolean;
   onNotify?: (msg: string) => void;
@@ -214,6 +222,10 @@ const r2 = (v: number) => Math.round(v * 100) / 100;
 export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   project,
   setProject,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onRunAudit,
   aiLoading,
   onNotify,
@@ -254,10 +266,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const [selectedStairId, setSelectedStairId] = useState<string | null>(null);
   const [selectedTreeId, setSelectedTreeId] = useState<string | null>(null);
 
-  // Undo / redo history for furniture & label edits
-  const [past, setPast] = useState<FurnitureItem[][]>([]);
-  const [future, setFuture] = useState<FurnitureItem[][]>([]);
-  const dragOrigFurnRef = useRef<FurnitureItem[] | null>(null);
+
 
   const [dragOp, setDragOp] = useState<
     | { kind: 'furnMove'; id: string; dx: number; dy: number }
@@ -290,7 +299,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
 
   // Exact Developed Plan Area Metrics (strictly from drafted rooms & walls)
   const developedPlan = useMemo(() => {
-    const carpetSqM = resolvedRooms.reduce((s, r) => s + Math.max(0, r.wM * r.hM), 0);
+    const carpetSqM = resolvedRooms.reduce((s, r) => s + getShapeAreaSqM(r), 0);
     const carpetSqFt = Math.round(carpetSqM * SQFT_PER_SQM);
     const rawWallFootprintSqM = cad.walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92;
     const wallAreaSqFt =
@@ -302,7 +311,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     const otherFloor = project.activeFloor === 'ground' ? project.floorStore.first : project.floorStore.ground;
     let otherBuiltUpSqFt = 0;
     if (site.floorsCount === 2 && otherFloor?.cad?.rooms?.length) {
-      const oCarpet = Math.round(otherFloor.cad.rooms.reduce((s, r) => s + Math.max(0, r.wM * r.hM), 0) * SQFT_PER_SQM);
+      const oCarpet = Math.round(otherFloor.cad.rooms.reduce((s, r) => s + getShapeAreaSqM(r), 0) * SQFT_PER_SQM);
       const oWall =
         otherFloor.cad.walls.length > 0
           ? Math.round(otherFloor.cad.walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92 * SQFT_PER_SQM)
@@ -397,8 +406,6 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
 
   const commitFurniture = useCallback(
     (updater: (prev: FurnitureItem[]) => FurnitureItem[]) => {
-      setPast((p) => [...p.slice(-29), furniture]);
-      setFuture([]);
       setProject((prev) => ({
         ...prev,
         cad: {
@@ -407,26 +414,8 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
         },
       }));
     },
-    [furniture, setProject]
+    [setProject]
   );
-
-  const undoFurn = useCallback(() => {
-    if (!past.length) return;
-    const last = past[past.length - 1];
-    setPast((p) => p.slice(0, -1));
-    setFuture((f) => [furniture, ...f.slice(0, 29)]);
-    setProject((prev) => ({ ...prev, cad: { ...prev.cad, furniture: last } }));
-    setSelectedFurnId(null);
-  }, [past, furniture, setProject]);
-
-  const redoFurn = useCallback(() => {
-    if (!future.length) return;
-    const next = future[0];
-    setFuture((f) => f.slice(1));
-    setPast((p) => [...p, furniture]);
-    setProject((prev) => ({ ...prev, cad: { ...prev.cad, furniture: next } }));
-    setSelectedFurnId(null);
-  }, [future, furniture, setProject]);
 
   const duplicateSelected = useCallback(() => {
     if (!selectedFurn) return;
@@ -461,16 +450,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        undoFurn();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
-        e.preventDefault();
-        redoFurn();
-        return;
-      }
+
       if (!selectedFurn || selectedFurn.locked) return;
 
       if (e.key.toLowerCase() === 'r') {
@@ -497,7 +477,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedFurn, undoFurn, redoFurn, commitFurniture, duplicateSelected, deleteSelected]);
+  }, [selectedFurn, commitFurniture, duplicateSelected, deleteSelected]);
 
   const snap = (v: number) => (furnSnap > 0 ? r2(Math.round(v / furnSnap) * furnSnap) : r2(v));
 
@@ -626,13 +606,6 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   };
 
   const handlePointerUp = () => {
-    if (dragOp && (dragOp.kind === 'furnMove' || dragOp.kind === 'furnRotate' || dragOp.kind === 'furnResize')) {
-      if (dragOrigFurnRef.current) {
-        setPast((p) => [...p.slice(-29), dragOrigFurnRef.current!]);
-        setFuture([]);
-      }
-      dragOrigFurnRef.current = null;
-    }
     setDragOp(null);
   };
 
@@ -664,8 +637,6 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     const nextCadBase = { ...cad, rooms: activeRooms };
     const fresh = autoPopulateFurnitureForCAD(nextCadBase, activeRooms);
     const fit = fitPlotAndLandscapeToCAD(site, nextCadBase);
-    setPast((p) => [...p.slice(-29), furniture]);
-    setFuture([]);
     setProject((prev) => ({
       ...prev,
       site: { ...prev.site, plotCorners: fit.plotCorners },
@@ -687,8 +658,6 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     const rm = activeRooms.find((r) => r.id === roomId);
     if (!rm) return;
     const roomItems = generateFurnitureForRoom(rm, { ...cad, rooms: activeRooms });
-    setPast((p) => [...p.slice(-29), furniture]);
-    setFuture([]);
     setProject((prev) => ({
       ...prev,
       cad: {
@@ -1172,10 +1141,10 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
           >
             <Maximize2 className="h-3 w-3" /> Fit Plot/Legend
           </button>
-          <button onClick={undoFurn} disabled={!past.length} className="rounded border border-slate-300 p-1 text-slate-600 disabled:opacity-35" title="Undo Furniture (Ctrl+Z)">
+          <button onClick={() => { onUndo(); setSelectedFurnId(null); setSelectedStairId(null); setSelectedTreeId(null); }} disabled={!canUndo} className="rounded border border-slate-300 p-1 text-slate-600 disabled:opacity-35" title="Undo (Ctrl+Z)">
             <Undo2 className="h-3.5 w-3.5" />
           </button>
-          <button onClick={redoFurn} disabled={!future.length} className="rounded border border-slate-300 p-1 text-slate-600 disabled:opacity-35" title="Redo Furniture (Ctrl+Y)">
+          <button onClick={() => { onRedo(); setSelectedFurnId(null); setSelectedStairId(null); setSelectedTreeId(null); }} disabled={!canRedo} className="rounded border border-slate-300 p-1 text-slate-600 disabled:opacity-35" title="Redo (Ctrl+Y)">
             <Redo2 className="h-3.5 w-3.5" />
           </button>
           <button
@@ -1443,9 +1412,12 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               />
             )}
 
-            {/* Room Floor Finishes + Custom Per-Room Color Tint (Clickable in Floors mode!) */}
+            {/* Room Floor Finishes + Custom Per-Room Color Tint (True Polygon Fill for L-Shapes & Custom Shapes!) */}
             {resolvedRooms.map((r) => {
               const isRoomSel = mode === 'floors' && selectedRoomObj?.id === r.id;
+              const polyPts = getShapePolygon(r)
+                .map(([x, y]) => `${(x * pxPerM).toFixed(1)},${(y * pxPerM).toFixed(1)}`)
+                .join(' ');
               return (
                 <g
                   key={`fl-${r.id}`}
@@ -1460,31 +1432,22 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                       : undefined
                   }
                 >
-                  <rect
-                    x={r.xM * pxPerM}
-                    y={r.yM * pxPerM}
-                    width={r.wM * pxPerM}
-                    height={r.hM * pxPerM}
+                  <polygon
+                    points={polyPts}
                     fill={r.floorFinish === 'solid' && r.floorColor ? r.floorColor : floorPatternId(r.floorFinish, r.floorRotate)}
                   />
                   {/* Optional custom tint glaze over wood/tile texture */}
                   {r.floorColor && r.floorFinish !== 'solid' && (
-                    <rect
-                      x={r.xM * pxPerM}
-                      y={r.yM * pxPerM}
-                      width={r.wM * pxPerM}
-                      height={r.hM * pxPerM}
+                    <polygon
+                      points={polyPts}
                       fill={r.floorColor}
                       fillOpacity="0.42"
                     />
                   )}
                   {isRoomSel && (
-                    <rect
+                    <polygon
                       data-export-ignore="true"
-                      x={r.xM * pxPerM + 2}
-                      y={r.yM * pxPerM + 2}
-                      width={Math.max(4, r.wM * pxPerM - 4)}
-                      height={Math.max(4, r.hM * pxPerM - 4)}
+                      points={polyPts}
                       fill="rgba(2,132,199,0.08)"
                       stroke="#0284c7"
                       strokeWidth="2.2"
@@ -1516,16 +1479,13 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                     setSelectedFurnId(it.id);
                     setPanelTab('inspector');
                     if (!it.locked) {
-                      dragOrigFurnRef.current = furniture;
                       setDragOp({ kind: 'furnMove', id: it.id, dx: p.xM - it.xM, dy: p.yM - it.yM });
                     }
                   }}
                   onRotateStart={() => {
-                    dragOrigFurnRef.current = furniture;
                     setDragOp({ kind: 'furnRotate', id: it.id });
                   }}
                   onResizeStart={() => {
-                    dragOrigFurnRef.current = furniture;
                     setDragOp({ kind: 'furnResize', id: it.id });
                   }}
                 />
@@ -1749,9 +1709,10 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               const off = labelOffsets[r.id] || { dxM: 0, dyM: 0 };
               const defaultOffsetY = r.category === 'master_bedroom' ? -0.65 : r.category === 'kitchen' ? 0.55 : 0;
               const defaultOffsetX = r.category === 'master_bedroom' ? -0.75 : 0;
-              const cx = (r.xM + r.wM / 2 + defaultOffsetX + off.dxM) * pxPerM;
-              const cy = (r.yM + r.hM / 2 + defaultOffsetY + off.dyM) * pxPerM;
-              const sf = Math.round(r.wM * r.hM * SQFT_PER_SQM);
+              const [polyCx, polyCy] = polygonCentroid(r);
+              const cx = (polyCx + defaultOffsetX + off.dxM) * pxPerM;
+              const cy = (polyCy + defaultOffsetY + off.dyM) * pxPerM;
+              const sf = getShapeAreaSqFt(r);
 
               return (
                 <g
@@ -2400,7 +2361,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                     <option value="auto">Active / First Room</option>
                     {resolvedRooms.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.number}. {r.name} ({Math.round(r.wM * r.hM * SQFT_PER_SQM)} sf)
+                        {r.number}. {r.name} ({getShapeAreaSqFt(r)} sf)
                       </option>
                     ))}
                   </select>
@@ -2684,7 +2645,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                 </thead>
                 <tbody>
                   {resolvedRooms.map((r) => {
-                    const sqm = r.wM * r.hM;
+                    const sqm = getShapeAreaSqM(r);
                     const sf = Math.round(sqm * SQFT_PER_SQM);
                     return (
                       <tr key={r.id} className="border-b border-slate-100 font-mono">

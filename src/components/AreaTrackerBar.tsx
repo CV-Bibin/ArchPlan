@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Edit3, Target } from 'lucide-react';
 import { CADFloorPlan, FloorDesignData, FloorLevel, MassingBlock, RoomNode, SiteConfig, StageId } from '../types/architecture';
-import { getAreaStatus, getClientTargetSummary, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
+import { getAreaStatus, getClientTargetSummary, getShapeAreaSqM, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
 
 interface AreaTrackerBarProps {
   stage: StageId;
@@ -17,11 +17,11 @@ interface AreaTrackerBarProps {
 function estimateFloorBuiltUp(data?: FloorDesignData): number {
   if (!data) return 0;
   if (data.cad?.rooms?.length) {
-    const carpet = Math.round(data.cad.rooms.reduce((s, r) => s + r.wM * r.hM, 0) * SQFT_PER_SQM);
+    const carpet = Math.round(data.cad.rooms.reduce((s, r) => s + getShapeAreaSqM(r), 0) * SQFT_PER_SQM);
     return Math.round(carpet * WALL_ALLOWANCE_FACTOR);
   }
   if (data.massing?.length) {
-    const net = Math.round(data.massing.reduce((s, b) => s + b.wM * b.hM, 0) * SQFT_PER_SQM);
+    const net = Math.round(data.massing.reduce((s, b) => s + getShapeAreaSqM(b), 0) * SQFT_PER_SQM);
     return Math.round(net * WALL_ALLOWANCE_FACTOR);
   }
   const net = data.rooms.reduce((s, r) => s + (r.targetSqFt || 0), 0);
@@ -44,7 +44,7 @@ export const AreaTrackerBar: React.FC<AreaTrackerBarProps> = ({
 
   const summary = useMemo(() => getClientTargetSummary(site, rooms, cad), [site, rooms, cad]);
   const massingNetSqFt = useMemo(
-    () => Math.round(massing.reduce((s, b) => s + b.wM * b.hM, 0) * SQFT_PER_SQM),
+    () => Math.round(massing.reduce((s, b) => s + getShapeAreaSqM(b), 0) * SQFT_PER_SQM),
     [massing]
   );
   const massingBuiltUpSqFt = Math.round(massingNetSqFt * WALL_ALLOWANCE_FACTOR);
