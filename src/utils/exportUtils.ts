@@ -63,8 +63,8 @@ function wallToDoubleLine(w: WallSegment): string {
   if (len < 1e-4) return '';
   const nx = (-dy / len) * (w.thicknessM / 2);
   const ny = (dx / len) * (w.thicknessM / 2);
-  const layer = w.type === 'exterior' || w.type === 'cavity' ? 'WALL_EXT' : 'WALL_INT';
-  const color = w.type === 'exterior' || w.type === 'cavity' ? 7 : 8;
+  const layer = w.type === 'railing' ? 'HANDRAIL' : w.type === 'exterior' || w.type === 'cavity' ? 'WALL_EXT' : 'WALL_INT';
+  const color = w.type === 'railing' ? 30 : w.type === 'exterior' || w.type === 'cavity' ? 7 : 8;
   return [
     dxfLine(layer, w.x1 + nx, w.y1 + ny, w.x2 + nx, w.y2 + ny, color),
     dxfLine(layer, w.x1 - nx, w.y1 - ny, w.x2 - nx, w.y2 - ny, color),

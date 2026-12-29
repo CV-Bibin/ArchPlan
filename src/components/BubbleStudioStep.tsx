@@ -27,6 +27,7 @@ import {
   MatrixRelation,
   PositionLock,
   ProjectState,
+  RoadSide,
   RoomNode,
   SketchStroke,
   WallSegment,
@@ -44,6 +45,7 @@ import {
   northAngleForFrontDirection,
   rotateNormalizedPoint,
   SECTOR_MAP,
+  snapLockedRoomsToCompass,
   trueNorthToSheet,
 } from '../utils/vastuEngine';
 import { getAreaStatus, getClientTargetSummary, SQFT_PER_SQM } from '../utils/cadCompiler';
@@ -114,54 +116,78 @@ export const BubbleStudioStep: React.FC<BubbleStudioStepProps> = ({
   const areaSummary = useMemo(() => getClientTargetSummary(site, rooms, project.cad), [site, rooms, project.cad]);
   const bubbleStatus = getAreaStatus(areaSummary.programBuiltUpSqFt, areaSummary.clientGfSqFt);
 
+  // Keep any compass-locked rooms accurately anchored to their exact true-compass sector whenever northAngle changes!
+  useEffect(() => {
+    const needsSnap = rooms.some((r) => {
+      if (r.lock === 'FREE') return false;
+      const ev = evaluateRoom(r, true, northAngle);
+      return ev.sector !== r.lock;
+    });
+    if (needsSnap) {
+      setProjectSilent((prev) => ({
+        ...prev,
+        rooms: snapLockedRoomsToCompass(prev.rooms, normalizeDeg(prev.site.northAngle || 0)),
+      }));
+    }
+  }, [northAngle, rooms, setProjectSilent]);
+
   // Rotate whole bubble diagram + North Compass cleanly to ANY angle!
-  const applyOrientation = (nextNorthAngle: number) => {
+  // Locked rooms ALWAYS re-anchor to their EXACT true-compass sector (SE, SW, NE, etc.) — never drifting!
+  const applyOrientation = (nextNorthAngle: number, syncFront?: RoadSide) => {
     const cleanNext = normalizeDeg(nextNorthAngle);
     const delta = cleanNext - northAngle;
-    if (delta === 0) return;
+    if (delta === 0 && (!syncFront || syncFront === site.frontFacing)) return;
 
     const rad = (delta * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
 
-    setProject((prev) => ({
-      ...prev,
-      site: { ...prev.site, northAngle: cleanNext },
-      rooms: rotateWithBubbles
+    setProject((prev) => {
+      const movedRooms = rotateWithBubbles
         ? prev.rooms.map((r) => {
+            if (r.lock !== 'FREE') return r;
             const rot = rotateNormalizedPoint(r.x, r.y, delta);
             return { ...r, x: rot.x, y: rot.y, vx: 0, vy: 0 };
           })
-        : prev.rooms,
-      sketches: rotateWithBubbles
-        ? prev.sketches.map((st) => ({
-            ...st,
-            points: st.points.map((pt) => {
-              const dx = pt.x - CW / 2;
-              const dy = pt.y - CH / 2;
-              return { x: CW / 2 + dx * cos - dy * sin, y: CH / 2 + dx * sin + dy * cos };
-            }),
-          }))
-        : prev.sketches,
-    }));
+        : prev.rooms;
+
+      return {
+        ...prev,
+        site: {
+          ...prev.site,
+          northAngle: cleanNext,
+          ...(syncFront ? { frontFacing: syncFront } : {}),
+        },
+        // ALWAYS snap locked rooms to exact true-compass coordinates for the new orientation!
+        rooms: snapLockedRoomsToCompass(movedRooms, cleanNext),
+        sketches: rotateWithBubbles
+          ? prev.sketches.map((st) => ({
+              ...st,
+              points: st.points.map((pt) => {
+                const dx = pt.x - CW / 2;
+                const dy = pt.y - CH / 2;
+                return { x: CW / 2 + dx * cos - dy * sin, y: CH / 2 + dx * sin + dy * cos };
+              }),
+            }))
+          : prev.sketches,
+      };
+    });
   };
 
   const setFrontSideDirection = (dir: CardinalDirection) => {
-    applyOrientation(northAngleForFrontDirection(dir));
+    const roadSync: RoadSide | undefined = ['N', 'E', 'S', 'W'].includes(dir) ? (dir as RoadSide) : undefined;
+    applyOrientation(northAngleForFrontDirection(dir), roadSync);
   };
 
   // Lock a specific bubble to ANY chosen true-compass zone (NW, N, NE, W, CENTER, E, SW, S, SE) or unlock (FREE)
   const lockRoomToSector = (roomId: string, sector: PositionLock) => {
-    setProject((prev) => ({
-      ...prev,
-      rooms: prev.rooms.map((r) => {
-        if (r.id !== roomId) return r;
-        if (sector === 'FREE') return { ...r, lock: 'FREE' };
-        const info = SECTOR_MAP[sector];
-        const pt = trueNorthToSheet(info.x, info.y, northAngle);
-        return { ...r, lock: sector, x: pt.x, y: pt.y, vx: 0, vy: 0 };
-      }),
-    }));
+    setProject((prev) => {
+      const updated = prev.rooms.map((r) => (r.id === roomId ? { ...r, lock: sector } : r));
+      return {
+        ...prev,
+        rooms: snapLockedRoomsToCompass(updated, normalizeDeg(prev.site.northAngle || 0)),
+      };
+    });
   };
 
   const lockAllToVastuRecs = () => {
@@ -923,7 +949,7 @@ export const BubbleStudioStep: React.FC<BubbleStudioStepProps> = ({
                 onClick={() =>
                   setProject((p) => ({
                     ...p,
-                    rooms: p.rooms.map((r) => (r.id === selectedRoom.id ? { ...r, lock: r.lock === 'FREE' ? 'CENTER' : 'FREE' } : r)),
+                    rooms: snapLockedRoomsToCompass(p.rooms.map((r) => (r.id === selectedRoom.id ? { ...r, lock: r.lock === 'FREE' ? 'CENTER' : 'FREE' } : r)), normalizeDeg(p.site.northAngle || 0)),
                   }))
                 }
                 className="flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-bold text-slate-700"

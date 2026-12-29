@@ -50,9 +50,12 @@ import {
   RenderTheme,
   StaircaseItem,
   StaircaseType,
+  WallType,
 } from '../types/architecture';
 import { DEFAULT_FINISH_BY_CAT, FINISH_LABELS } from '../utils/presets';
 import {
+  analyzeWallTopologyAndArea,
+  autoClassifyBoundaryWalls,
   derivePlanRoomsForCAD,
   fmtDim,
   getCADMetrics,
@@ -272,6 +275,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const [selectedFurnId, setSelectedFurnId] = useState<string | null>(null);
   const [selectedStairId, setSelectedStairId] = useState<string | null>(null);
   const [selectedCutoutId, setSelectedCutoutId] = useState<string | null>(null);
+  const [selectedWallId, setSelectedWallId] = useState<string | null>(null);
   const [selectedTreeId, setSelectedTreeId] = useState<string | null>(null);
 
 
@@ -292,6 +296,10 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   >(null);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const threeCaptureRef = useRef<((scale?: number, filename?: string) => Promise<boolean>) | null>(null);
+  const registerThreeCapture = useCallback((fn: ((scale?: number, filename?: string) => Promise<boolean>) | null) => {
+    threeCaptureRef.current = fn;
+  }, []);
   const tc = THEME_CFG[theme];
   const isPres = theme === 'presentation' || theme === 'watercolor_ink';
   const isWatercolor = theme === 'watercolor_ink';
@@ -362,6 +370,14 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const selectedCutout = useMemo(
     () => cutouts.find((ct) => ct.id === selectedCutoutId) || null,
     [cutouts, selectedCutoutId]
+  );
+  const selectedWallObj = useMemo(
+    () => cad.walls.find((w) => w.id === selectedWallId) || null,
+    [cad.walls, selectedWallId]
+  );
+  const wallTopo = useMemo(
+    () => analyzeWallTopologyAndArea({ ...cad, rooms: resolvedRooms }, project.activeFloor),
+    [cad, resolvedRooms, project.activeFloor]
   );
 
   // House outer bounding box for roof overhang & bounds check
@@ -763,10 +779,20 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     setSelectedFurnId(null);
     setSelectedStairId(null);
     setSelectedCutoutId(null);
+    setSelectedWallId(null);
     setSelectedTreeId(null);
     setExportBusy(true);
     // Allow React to clear selection outline one frame before capturing
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    if (isIso3D && threeCaptureRef.current) {
+      const ok = await threeCaptureRef.current(
+        pngScale,
+        `${(site.projectName || 'archistudio').replace(/\s+/g, '_')}_3d_cutaway.png`
+      );
+      setExportBusy(false);
+      onNotify?.(ok ? 'Exported crisp 3D cutaway PNG!' : '3D PNG capture failed.');
+      return;
+    }
     const res = await exportSVGToPNG(
       svgRef.current,
       `${site.projectName.replace(/\s+/g, '_')}_plan_${pngScale}x.png`,
@@ -786,6 +812,10 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   };
 
   const handleExportSVG = async () => {
+    if (isIso3D) {
+      onNotify?.('3D Cutaway is a live WebGL render — use HD PNG or .GLB export inside the 3D view.');
+      return;
+    }
     setSelectedFurnId(null);
     setSelectedStairId(null);
     setSelectedCutoutId(null);
@@ -1018,6 +1048,37 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     onNotify?.('Removed floor slab cutout.');
   };
 
+  const patchWallSegment = (wallId: string, nextType: WallType, railingStyle?: HandrailStyle) => {
+    const nextTh = nextType === 'railing' ? 0.08 : nextType === 'cavity' ? 0.3 : nextType === 'exterior' ? 0.23 : 0.115;
+    const nextH = nextType === 'railing' ? 1.05 : nextType === 'low' ? 0.45 : 3.0;
+    setProject((prev) => ({
+      ...prev,
+      cad: {
+        ...prev.cad,
+        walls: prev.cad.walls.map((w) =>
+          w.id === wallId
+            ? {
+                ...w,
+                type: nextType,
+                thicknessM: nextTh,
+                heightM: nextH,
+                material: nextType === 'railing' ? 'railing' : nextType === 'cavity' ? 'porotherm' : nextType === 'exterior' ? 'laterite' : nextType === 'jali' ? 'jali' : 'brick',
+                ...(nextType === 'railing' ? { railingStyle: railingStyle || w.railingStyle || 'glass_wood' } : {}),
+              }
+            : w
+        ),
+      },
+    }));
+  };
+
+  const handleAutoDetectBoundaryStage5 = () => {
+    const { walls: classified, report } = autoClassifyBoundaryWalls(site, { ...cad, rooms: resolvedRooms }, project.activeFloor);
+    setProject((prev) => ({ ...prev, cad: { ...prev.cad, walls: classified } }));
+    onNotify?.(
+      `Detected ${report.boundaryWallIds.length} outer boundary walls & ${report.sitoutEdgeWallIds.length} sitout/balcony edges!`
+    );
+  };
+
   return (
     <div className="mx-auto flex max-w-[1800px] flex-col gap-3 overflow-x-hidden p-3.5">
       {/* 2-Floor G+1 Continuation Banner */}
@@ -1095,7 +1156,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
             { id: 'view', label: 'View', icon: Eye },
             { id: 'furniture', label: 'Furniture', icon: Armchair },
             { id: 'staircase', label: 'Stairs', icon: Footprints },
-            { id: 'cutout', label: 'Cut/Rail', icon: Fence },
+            { id: 'cutout', label: 'Walls/Rail', icon: Fence },
             { id: 'floors', label: 'Floors', icon: Palette },
             { id: 'site', label: 'Plants & Plot', icon: Trees },
             { id: 'labels', label: 'Labels', icon: Tag },
@@ -1330,6 +1391,8 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               totalBuiltUpSqM={developedPlan.totalBuiltUpSqM}
               carpetSqFt={developedPlan.carpetSqFt}
               activeFloor={project.activeFloor}
+              onNotify={onNotify}
+              onRegisterCapture={registerThreeCapture}
             />
           ) : (
           <svg
@@ -1342,7 +1405,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
             onPointerDown={() => {
               if (mode === 'furniture') setSelectedFurnId(null);
               if (mode === 'staircase') setSelectedStairId(null);
-              if (mode === 'cutout') setSelectedCutoutId(null);
+              if (mode === 'cutout') { setSelectedCutoutId(null); setSelectedWallId(null); }
               if (mode === 'site') setSelectedTreeId(null);
             }}
             onPointerMove={handlePointerMove}
@@ -1664,18 +1727,83 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                 />
               ))}
 
-            {/* Thick Charcoal Poché Walls with subtle 2.5D shadow */}
-            <g filter={isPres ? 'url(#wallShadow)' : undefined} pointerEvents="none">
-              {cad.walls.map((w) => (
-                <polygon
-                  key={w.id}
-                  points={wallRectPoints(w, pxPerM)}
-                  fill={w.type === 'low' ? '#cbd5e1' : w.type === 'exterior' || w.type === 'cavity' ? tc.wallExt : tc.wallInt}
-                  stroke={w.type === 'low' ? '#64748b' : tc.wallExt}
-                  strokeWidth="0.7"
-                  strokeDasharray={w.type === 'jali' ? '3 2' : undefined}
-                />
-              ))}
+            {/* Thick Charcoal Poché Walls + Sitout/Balcony Railings (Clickable in Walls/Rail mode to set Boundary or Railing!) */}
+            <g filter={isPres ? 'url(#wallShadow)' : undefined} pointerEvents={mode === 'cutout' ? 'auto' : 'none'}>
+              {cad.walls.map((w) => {
+                const isSelW = mode === 'cutout' && selectedWallId === w.id;
+                const isRail = w.type === 'railing';
+                const rStyle = w.railingStyle || 'glass_wood';
+                const railStroke = rStyle === 'glass_wood' ? '#7c4a21' : rStyle === 'steel' ? '#334155' : '#475569';
+                const railFill = rStyle === 'glass_wood' ? '#bae6fd' : rStyle === 'steel' ? '#cbd5e1' : '#94a3b8';
+                const segM = wallLength(w);
+                const posts = isRail ? Math.max(2, Math.round(segM / 1.05) + 1) : 0;
+
+                return (
+                  <g
+                    key={w.id}
+                    className={mode === 'cutout' ? 'cursor-pointer' : ''}
+                    onPointerDown={
+                      mode === 'cutout'
+                        ? (e) => {
+                            e.stopPropagation();
+                            setSelectedWallId(w.id);
+                            setSelectedCutoutId(null);
+                            setPanelTab('cutout');
+                          }
+                        : undefined
+                    }
+                  >
+                    <polygon
+                      points={wallRectPoints(w, pxPerM)}
+                      fill={
+                        isRail
+                          ? railFill
+                          : w.type === 'low'
+                          ? '#cbd5e1'
+                          : w.type === 'exterior' || w.type === 'cavity'
+                          ? tc.wallExt
+                          : tc.wallInt
+                      }
+                      stroke={isSelW ? '#0284c7' : isRail ? railStroke : w.type === 'low' ? '#64748b' : tc.wallExt}
+                      strokeWidth={isSelW ? 2.4 : isRail ? 1.1 : 0.7}
+                      strokeDasharray={w.type === 'jali' ? '3 2' : undefined}
+                    />
+                    {isRail && (
+                      <g pointerEvents="none">
+                        {rStyle !== 'parapet' && (
+                          <line
+                            x1={w.x1 * pxPerM}
+                            y1={w.y1 * pxPerM}
+                            x2={w.x2 * pxPerM}
+                            y2={w.y2 * pxPerM}
+                            stroke={railStroke}
+                            strokeWidth="0.9"
+                            strokeDasharray={rStyle === 'steel' ? '3 3' : undefined}
+                          />
+                        )}
+                        {Array.from({ length: posts }).map((_, pi) => {
+                          const t = posts <= 1 ? 0.5 : pi / (posts - 1);
+                          const px = (w.x1 + (w.x2 - w.x1) * t) * pxPerM;
+                          const py = (w.y1 + (w.y2 - w.y1) * t) * pxPerM;
+                          return (
+                            <rect
+                              key={pi}
+                              x={px - 2.3}
+                              y={py - 2.3}
+                              width="4.6"
+                              height="4.6"
+                              rx="0.7"
+                              fill={railStroke}
+                              stroke="#ffffff"
+                              strokeWidth="0.5"
+                            />
+                          );
+                        })}
+                      </g>
+                    )}
+                  </g>
+                );
+              })}
             </g>
 
             {/* Doors, Windows, Sliding Glass, Arches, Jali */}
@@ -2149,7 +2277,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                 }}
                 className={`rounded py-1 ${panelTab === 'cutout' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600'}`}
               >
-                Cut
+                Walls
               </button>
               <button
                 onClick={() => {
@@ -2181,8 +2309,86 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
 
             {panelTab === 'cutout' ? (
               <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 text-xs">
+                {/* Boundary Wall & Sitout Railing Selector (Click ANY wall on the plan!) */}
+                <div className="space-y-2 rounded-lg border border-teal-200 bg-teal-50/70 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-teal-950">
+                      Boundary Walls & Sitout Railings
+                    </span>
+                    <button
+                      onClick={handleAutoDetectBoundaryStage5}
+                      className="rounded bg-teal-700 px-2 py-0.5 text-[9.5px] font-bold text-white hover:bg-teal-800"
+                    >
+                      Auto-Detect
+                    </button>
+                  </div>
+                  <div className="font-mono text-[9.5px] text-teal-900">
+                    {wallTopo.boundaryWallIds.length} outer boundary · {wallTopo.sitoutEdgeWallIds.length} sitout/open · {wallTopo.railingWallIds.length} railing(s)
+                  </div>
+                  {selectedWallObj ? (
+                    <div className="space-y-1.5 rounded border border-teal-200 bg-white p-2">
+                      <div className="flex items-center justify-between text-[10.5px] font-bold text-slate-900">
+                        <span>Wall ({wallLength(selectedWallObj).toFixed(2)}m · {selectedWallObj.type})</span>
+                        <button
+                          onClick={() => {
+                            setProject((p) => ({
+                              ...p,
+                              cad: {
+                                ...p.cad,
+                                walls: p.cad.walls.filter((w) => w.id !== selectedWallObj.id),
+                                openings: p.cad.openings.filter((o) => o.wallId !== selectedWallObj.id),
+                              },
+                            }));
+                            setSelectedWallId(null);
+                          }}
+                          className="text-rose-600 hover:underline text-[10px]"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 font-mono text-[9.5px]">
+                        {([
+                          { t: 'exterior', lbl: 'Boundary' },
+                          { t: 'cavity', lbl: 'West 300' },
+                          { t: 'interior', lbl: 'Interior' },
+                          { t: 'railing', lbl: 'Railing' },
+                          { t: 'low', lbl: 'Low Curb' },
+                          { t: 'jali', lbl: 'Jali' },
+                        ] as { t: WallType; lbl: string }[]).map((opt) => (
+                          <button
+                            key={opt.t}
+                            onClick={() => patchWallSegment(selectedWallObj.id, opt.t)}
+                            className={`rounded border py-1 font-bold ${
+                              selectedWallObj.type === opt.t
+                                ? 'border-slate-900 bg-slate-900 text-teal-300'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-teal-500'
+                            }`}
+                          >
+                            {opt.lbl}
+                          </button>
+                        ))}
+                      </div>
+                      {selectedWallObj.type === 'railing' && (
+                        <select
+                          value={selectedWallObj.railingStyle || 'glass_wood'}
+                          onChange={(e) => patchWallSegment(selectedWallObj.id, 'railing', e.target.value as HandrailStyle)}
+                          className="w-full rounded border border-slate-300 px-1.5 py-1 text-[10.5px] font-semibold"
+                        >
+                          <option value="glass_wood">Glass + Wood Handrail</option>
+                          <option value="steel">SS Steel Balustrade</option>
+                          <option value="parapet">Masonry Parapet</option>
+                        </select>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-teal-900/80">
+                      Click <strong>any wall segment</strong> on the plan to set it as Outer Boundary, Sitout Railing, Low Curb, or Interior Wall.
+                    </div>
+                  )}
+                </div>
+
                 <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-2 text-[10.5px] text-rose-950">
-                  <strong>Top-Floor Slab Cutout & Handrails:</strong> Cut open the top landing or double-height void, drag the 4 red corners to size, and click any edge (<strong>RAIL / OPEN</strong>) to add protective balustrades. Cutout area is automatically deducted!
+                  <strong>Top-Floor Slab Cutout & Handrails:</strong> Cut open the top landing or double-height void, drag corners to size, and click edges (<strong>RAIL / OPEN</strong>).
                 </div>
 
                 <div className="grid grid-cols-2 gap-1.5">

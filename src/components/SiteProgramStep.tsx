@@ -26,7 +26,7 @@ import {
   SizePreset,
 } from '../types/architecture';
 import { QUICK_FILL_TEMPLATES, SIZE_TO_SQFT, ZONE_META } from '../utils/presets';
-import { checkSiteCompliance, makeMatrixKey } from '../utils/vastuEngine';
+import { checkSiteCompliance, makeMatrixKey, normalizeDeg, northAngleForFrontDirection, rotateNormalizedPoint, snapLockedRoomsToCompass } from '../utils/vastuEngine';
 import { getAreaStatus, getClientTargetSummary, SQFT_PER_SQM } from '../utils/cadCompiler';
 
 interface SiteProgramStepProps {
@@ -152,10 +152,31 @@ export const SiteProgramStep: React.FC<SiteProgramStepProps> = ({
   };
 
   const updateRoom = (id: string, patch: Partial<RoomNode>) => {
-    setProject((prev) => ({
-      ...prev,
-      rooms: prev.rooms.map((r) => (r.id === id ? { ...r, ...patch } : r)),
-    }));
+    setProject((prev) => {
+      const updated = prev.rooms.map((r) => (r.id === id ? { ...r, ...patch } : r));
+      return {
+        ...prev,
+        rooms: patch.lock !== undefined ? snapLockedRoomsToCompass(updated, prev.site.northAngle || 0) : updated,
+      };
+    });
+  };
+
+  const handleFrontFacingChange = (nextFront: RoadSide) => {
+    setProject((prev) => {
+      const prevNorth = normalizeDeg(prev.site.northAngle || 0);
+      const nextNorth = northAngleForFrontDirection(nextFront);
+      const delta = nextNorth - prevNorth;
+      const rotated = prev.rooms.map((r) => {
+        if (r.lock !== 'FREE' || delta === 0) return r;
+        const rot = rotateNormalizedPoint(r.x, r.y, delta);
+        return { ...r, x: rot.x, y: rot.y, vx: 0, vy: 0 };
+      });
+      return {
+        ...prev,
+        site: { ...prev.site, frontFacing: nextFront, northAngle: nextNorth },
+        rooms: snapLockedRoomsToCompass(rotated, nextNorth),
+      };
+    });
   };
 
   const removeRoom = (id: string) => {
@@ -413,7 +434,7 @@ export const SiteProgramStep: React.FC<SiteProgramStepProps> = ({
                 <label className="mb-0.5 block text-[10px] font-semibold text-slate-500">Front Entry</label>
                 <select
                   value={site.frontFacing}
-                  onChange={(e) => updateSite({ frontFacing: e.target.value as RoadSide })}
+                  onChange={(e) => handleFrontFacingChange(e.target.value as RoadSide)}
                   className="w-full rounded border border-slate-400 bg-white px-2 py-1 text-xs font-bold"
                 >
                   <option value="N">North</option>

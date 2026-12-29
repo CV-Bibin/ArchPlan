@@ -50,6 +50,8 @@ import {
 } from '../types/architecture';
 import { DEFAULT_FINISH_BY_CAT, FINISH_LABELS, ZONE_META } from '../utils/presets';
 import {
+  analyzeWallTopologyAndArea,
+  autoClassifyBoundaryWalls,
   autoPlaceOpeningsOnWalls,
   bubbleCenterM,
   bubbleRadiusM,
@@ -123,11 +125,12 @@ const OPENING_PRESETS: { type: OpeningType; tag: string; label: string; widthM: 
   { type: 'jali_screen', tag: 'J1', label: 'Terracotta Jali (1.3m)', widthM: 1.3, heightM: 2.1, sillM: 0.2 },
 ];
 
-const WALL_PRESETS: { type: WallType; thicknessM: number; heightM: number; material: WallMaterial; label: string }[] = [
+const WALL_PRESETS: { type: WallType; thicknessM: number; heightM: number; material: WallMaterial; label: string; railingStyle?: HandrailStyle }[] = [
   { type: 'exterior', thicknessM: 0.23, heightM: 3.0, material: 'laterite', label: 'Ext 230' },
   { type: 'cavity', thicknessM: 0.30, heightM: 3.0, material: 'porotherm', label: 'West 300' },
   { type: 'interior', thicknessM: 0.115, heightM: 3.0, material: 'brick', label: 'Int 115' },
   { type: 'low', thicknessM: 0.115, heightM: 0.45, material: 'laterite', label: 'Low Curb' },
+  { type: 'railing', thicknessM: 0.08, heightM: 1.05, material: 'railing', label: 'Railing', railingStyle: 'glass_wood' },
   { type: 'jali', thicknessM: 0.15, heightM: 2.8, material: 'jali', label: 'Jali' },
 ];
 
@@ -270,6 +273,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
               heightM: wp.heightM,
               type: wp.type,
               material: wp.material,
+              ...(wp.railingStyle ? { railingStyle: wp.railingStyle } : {}),
             };
             commitCAD((prev) => ({ ...prev, walls: [...prev.walls, nw] }));
             setSelection({ kind: 'wall', id: nw.id });
@@ -301,6 +305,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
 
   const cells = useMemo(() => computeGridCells(cad, rooms, site), [cad, rooms, site]);
   const metrics = useMemo(() => getCADMetrics(cad), [cad]);
+  const wallTopo = useMemo(() => analyzeWallTopologyAndArea(cad, project.activeFloor), [cad, project.activeFloor]);
   const areaSummary = useMemo(() => getClientTargetSummary(site, rooms, cad), [site, rooms, cad]);
   const stage3BuiltUp = cad.rooms.length > 0 ? areaSummary.cadBuiltUpSqFt : areaSummary.gridBayBuiltUpSqFt;
   const stage3Status = getAreaStatus(stage3BuiltUp, areaSummary.clientGfSqFt);
@@ -644,6 +649,20 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
     flash(`Auto-placed ${ops.length} smart openings from your Matrix & West-sun rules!`);
   };
 
+  const handleAutoClassifyBoundary = () => {
+    if (!cad.walls.length) {
+      flash('Draw or build walls first.');
+      return;
+    }
+    const { walls: classified, report } = autoClassifyBoundaryWalls(site, cad, project.activeFloor);
+    commitCAD((prev) => ({ ...prev, walls: classified }));
+    flash(
+      report.hasOpenGap
+        ? `Classified ${report.boundaryWallIds.length} boundary & ${report.sitoutEdgeWallIds.length} sitout walls — note: outer wall loop has an open gap!`
+        : `Auto-classified ${report.boundaryWallIds.length} outer boundary walls, ${report.sitoutEdgeWallIds.length} sitout/balcony edges & ${report.interiorWallIds.length} interior walls · Exact Enclosed Area: ${report.enclosedNetSqFt + report.semiOpenSqFt} sf net (~${report.totalBuiltUpSqFt} sf built-up)!`
+    );
+  };
+
   const handleAutoRelabel = () => {
     commitCAD((prev) => {
       const { gridsX, gridsY } = relabelGrids(prev.gridsX, prev.gridsY);
@@ -770,6 +789,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
           heightM: wp.heightM,
           type: wp.type,
           material: wp.material,
+          ...(wp.railingStyle ? { railingStyle: wp.railingStyle } : {}),
         };
         commitCAD((prev) => ({ ...prev, walls: [...prev.walls, nw] }));
         setSelection({ kind: 'wall', id: nw.id });
@@ -1175,6 +1195,13 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
             )}
             {phase === 'walls' && (
               <>
+                <button
+                  onClick={handleAutoClassifyBoundary}
+                  className="flex items-center gap-1 rounded-lg border border-teal-500 bg-teal-50 px-2.5 py-1.5 text-[11px] font-bold text-teal-900 hover:bg-teal-100"
+                  title="Flood-fill actual drafted walls to auto-detect outer boundary walls, sitout/balcony edges & accurate enclosed area"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 text-teal-700" /> Auto-Detect Boundary & Area
+                </button>
                 <button
                   onClick={handleBuildWallsFromGrid}
                   className="flex items-center gap-1 rounded-lg border border-emerald-400 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
@@ -1822,9 +1849,10 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
               />
             )}
 
-            {/* 6. WALLS */}
+            {/* 6. WALLS & SITOUT/BALCONY RAILINGS */}
             {cad.walls.map((w) => {
               const isSel = selection?.kind === 'wall' && selection.id === w.id;
+              const isRail = w.type === 'railing';
               const strokeCol = isSel
                 ? '#0284c7'
                 : w.type === 'cavity'
@@ -1835,14 +1863,16 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                 ? '#94a3b8'
                 : w.type === 'jali'
                 ? '#b45309'
+                : isRail
+                ? '#7c4a21'
                 : '#475569';
               return (
                 <g key={w.id}>
                   <polygon
                     points={wallRectPoints(w, pxPerM)}
-                    fill={w.type === 'low' ? '#cbd5e1' : strokeCol}
-                    stroke={isSel ? '#0284c7' : '#0f172a'}
-                    strokeWidth={isSel ? 1.8 : 0.8}
+                    fill={isRail ? '#bae6fd' : w.type === 'low' ? '#cbd5e1' : strokeCol}
+                    stroke={isSel ? '#0284c7' : isRail ? '#7c4a21' : '#0f172a'}
+                    strokeWidth={isSel ? 1.8 : isRail ? 1.2 : 0.8}
                     strokeDasharray={w.type === 'jali' ? '4 2' : undefined}
                     className={tool === 'select' ? 'cursor-pointer' : 'pointer-events-none'}
                     onPointerDown={(e) => {
@@ -1851,6 +1881,13 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                       setSelection({ kind: 'wall', id: w.id });
                     }}
                   />
+                  {isRail && (
+                    <g pointerEvents="none">
+                      <line x1={w.x1 * pxPerM} y1={w.y1 * pxPerM} x2={w.x2 * pxPerM} y2={w.y2 * pxPerM} stroke="#7c4a21" strokeWidth="1" />
+                      <circle cx={w.x1 * pxPerM} cy={w.y1 * pxPerM} r="2.6" fill="#7c4a21" />
+                      <circle cx={w.x2 * pxPerM} cy={w.y2 * pxPerM} r="2.6" fill="#7c4a21" />
+                    </g>
+                  )}
                   {isSel && (
                     <>
                       <circle
@@ -2210,6 +2247,20 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                 <div className="font-sans text-[8.5px] text-slate-500">Client sf</div>
               </div>
             </div>
+            {wallTopo.hasWalls && (
+              <div className={`flex flex-wrap items-center justify-between gap-1 rounded px-2 py-1 font-mono text-[9.5px] ${
+                wallTopo.hasOpenGap ? 'bg-amber-100 text-amber-950' : 'bg-emerald-50 text-emerald-900'
+              }`}>
+                {wallTopo.hasOpenGap ? (
+                  <span>⚠ Outer boundary has an open gap — close walls for live enclosed area</span>
+                ) : (
+                  <>
+                    <span>Enclosed: <strong>{wallTopo.enclosedNetSqFt} sf</strong>{wallTopo.semiOpenSqFt > 0 ? ` + Sitout/Open: ${wallTopo.semiOpenSqFt} sf` : ''}</span>
+                    <span>{wallTopo.boundaryWallIds.length} ext · {wallTopo.sitoutEdgeWallIds.length} sitout</span>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {cad.walls.length > 0 && rooms.some((rm) => !cad.rooms.some((cr) => cr.id === rm.id)) && (
@@ -2424,13 +2475,26 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   <label className="text-[10px] text-slate-500">Type</label>
                   <select
                     value={selWall.type}
-                    onChange={(e) => commitCAD((p) => ({ ...p, walls: p.walls.map((w) => (w.id === selWall.id ? { ...w, type: e.target.value as WallType } : w)) }))}
+                    onChange={(e) => {
+                      const nextT = e.target.value as WallType;
+                      const nextTh = nextT === 'railing' ? 0.08 : nextT === 'cavity' ? 0.3 : nextT === 'exterior' ? 0.23 : 0.115;
+                      const nextH = nextT === 'railing' ? 1.05 : nextT === 'low' ? 0.45 : 3.0;
+                      commitCAD((p) => ({
+                        ...p,
+                        walls: p.walls.map((w) =>
+                          w.id === selWall.id
+                            ? { ...w, type: nextT, thicknessM: nextTh, heightM: nextH, ...(nextT === 'railing' ? { material: 'railing', railingStyle: w.railingStyle || 'glass_wood' } : {}) }
+                            : w
+                        ),
+                      }));
+                    }}
                     className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
                   >
                     <option value="exterior">Exterior</option>
                     <option value="cavity">West Cavity</option>
                     <option value="interior">Interior</option>
-                    <option value="low">Low Curb</option>
+                    <option value="low">Low Curb (Sitout)</option>
+                    <option value="railing">Railing / Balustrade</option>
                     <option value="jali">Jali Screen</option>
                   </select>
                 </div>
@@ -2448,8 +2512,28 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   <option value="solid_block">Solid Block</option>
                   <option value="glass">Glass Partition</option>
                   <option value="jali">Terracotta Jali</option>
+                  <option value="railing">Glass / Steel Railing</option>
                 </select>
               </div>
+              {selWall.type === 'railing' && (
+                <div>
+                  <label className="text-[10px] text-slate-500">Railing Style</label>
+                  <select
+                    value={selWall.railingStyle || 'glass_wood'}
+                    onChange={(e) =>
+                      commitCAD((p) => ({
+                        ...p,
+                        walls: p.walls.map((w) => (w.id === selWall.id ? { ...w, railingStyle: e.target.value as HandrailStyle } : w)),
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1 text-xs font-semibold"
+                  >
+                    <option value="glass_wood">Glass + Wood Handrail</option>
+                    <option value="steel">SS Steel Balustrade</option>
+                    <option value="parapet">Masonry Parapet (1.05m)</option>
+                  </select>
+                </div>
+              )}
             </div>
           )}
 

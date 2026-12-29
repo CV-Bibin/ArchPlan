@@ -25,7 +25,7 @@ function estimateFloorBuiltUp(data?: FloorDesignData, floor?: FloorLevel): numbe
     const roomMap = new Map(data.rooms.map((r) => [r.id, r]));
     const netSqM = data.massing.reduce((s, b) => {
       const rm = roomMap.get(b.roomId);
-      if (isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? floor, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, floor)) {
+      if (b.hidden || rm?.hidden || isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? floor, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, floor)) {
         return s;
       }
       return s + getShapeAreaSqM(b);
@@ -55,7 +55,7 @@ export const AreaTrackerBar: React.FC<AreaTrackerBarProps> = ({
     const rmMap = new Map(rooms.map((r) => [r.id, r]));
     const netM2 = massing.reduce((s, b) => {
       const rm = rmMap.get(b.roomId);
-      if (isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? activeFloor, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, activeFloor)) {
+      if (b.hidden || rm?.hidden || isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? activeFloor, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, activeFloor)) {
         return s;
       }
       return s + getShapeAreaSqM(b);

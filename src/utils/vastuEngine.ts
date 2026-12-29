@@ -85,6 +85,43 @@ export function sheetToTrueNorth(x: number, y: number, northAngle = 0): { x: num
 /**
  * Converts a True-North-Up normalized point (x, y) into current sheet coordinates by rotating by `+northAngle`.
  */
+
+/**
+ * Re-anchors every compass-locked room (lock !== 'FREE') to its EXACT true-compass
+ * sheet coordinates for the given `northAngle`.
+ * If multiple rooms share the same locked sector (e.g., Kitchen + Work Area in SE),
+ * fans them out slightly within that sector so they stay distinct and readable!
+ */
+export function snapLockedRoomsToCompass(rooms: RoomNode[], northAngle = 0): RoomNode[] {
+  const na = normalizeDeg(northAngle);
+  const sectorGroups = new Map<string, string[]>();
+  for (const r of rooms) {
+    if (r.lock !== 'FREE') {
+      const arr = sectorGroups.get(r.lock) || [];
+      arr.push(r.id);
+      sectorGroups.set(r.lock, arr);
+    }
+  }
+
+  return rooms.map((r) => {
+    if (r.lock === 'FREE') return r;
+    const info = SECTOR_MAP[r.lock];
+    if (!info) return r;
+    const group = sectorGroups.get(r.lock) || [r.id];
+    const idx = group.indexOf(r.id);
+    let tnX = info.x;
+    let tnY = info.y;
+    if (group.length > 1) {
+      const angle = (idx / group.length) * Math.PI * 2;
+      const rad = 0.055;
+      tnX = Math.min(0.9, Math.max(0.1, info.x + Math.cos(angle) * rad));
+      tnY = Math.min(0.9, Math.max(0.1, info.y + Math.sin(angle) * rad));
+    }
+    const pt = trueNorthToSheet(tnX, tnY, na);
+    return { ...r, x: pt.x, y: pt.y, vx: 0, vy: 0 };
+  });
+}
+
 export function trueNorthToSheet(x: number, y: number, northAngle = 0): { x: number; y: number } {
   if (normalizeDeg(northAngle) === 0) return { x, y };
   return rotateNormalizedPoint(x, y, northAngle);

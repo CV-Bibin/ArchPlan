@@ -130,6 +130,14 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   groundFloorData,
 }) => {
   const { site, rooms, matrix, massing } = project;
+  const visibleMassing = useMemo(() => {
+    const hiddenRoomIds = new Set(rooms.filter((r) => r.hidden).map((r) => r.id));
+    return massing.filter((b) => !b.hidden && !hiddenRoomIds.has(b.roomId));
+  }, [massing, rooms]);
+  const hiddenMassing = useMemo(() => {
+    const hiddenRoomIds = new Set(rooms.filter((r) => r.hidden).map((r) => r.id));
+    return massing.filter((b) => b.hidden || hiddenRoomIds.has(b.roomId));
+  }, [massing, rooms]);
   const isFirstFloor = project.activeFloor === 'first';
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -192,6 +200,25 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       setProject((prev) => ({ ...prev, massing: updater(prev.massing) }));
     },
     [setProject]
+  );
+
+  const toggleHideRoom = useCallback(
+    (roomId: string, hide: boolean) => {
+      setProject((prev) => ({
+        ...prev,
+        rooms: prev.rooms.map((r) => (r.id === roomId ? { ...r, hidden: hide } : r)),
+        massing: prev.massing.map((b) => (b.roomId === roomId ? { ...b, hidden: hide } : b)),
+      }));
+      if (hide && selectedId === roomId) setSelectedId(null);
+      if (!hide) setSelectedId(roomId);
+      const rm = rooms.find((r) => r.id === roomId);
+      onNotify?.(
+        hide
+          ? `Shelved "${rm?.name || 'Room'}" — excluded from area & next stages. Restore anytime from Hidden Rooms.`
+          : `Restored "${rm?.name || 'Room'}" back onto the plan!`
+      );
+    },
+    [setProject, selectedId, rooms, onNotify]
   );
 
   const selectedBlock = useMemo(() => massing.find((b) => b.roomId === selectedId) || null, [massing, selectedId]);
@@ -261,10 +288,10 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   const overlapSet = useMemo(() => {
     const overlapping = new Set<string>();
     const rects: { x: number; y: number; w: number; h: number }[] = [];
-    for (let i = 0; i < massing.length; i++) {
-      for (let j = i + 1; j < massing.length; j++) {
-        const a = massing[i];
-        const b = massing[j];
+    for (let i = 0; i < visibleMassing.length; i++) {
+      for (let j = i + 1; j < visibleMassing.length; j++) {
+        const a = visibleMassing[i];
+        const b = visibleMassing[j];
         if (polygonsOverlap(a, b)) {
           const x1 = Math.max(a.xM, b.xM);
           const y1 = Math.max(a.yM, b.yM);
@@ -277,7 +304,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       }
     }
     return { ids: overlapping, rects };
-  }, [massing]);
+  }, [visibleMassing]);
 
   const blocksTouch = (a: MassingBlock, b: MassingBlock, tol = 0.25) => {
     const hGap = Math.max(a.xM - (b.xM + b.wM), b.xM - (a.xM + a.wM));
@@ -290,7 +317,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   const massingNetSqM = useMemo(() => {
     const rmMap = new Map(rooms.map((r) => [r.id, r]));
     return round2(
-      massing.reduce((s, b) => {
+      visibleMassing.reduce((s, b) => {
         const rm = rmMap.get(b.roomId);
         const isVoid = isExcludedVoidRoom(
           {
@@ -304,7 +331,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
         return isVoid ? s : s + getShapeAreaSqM(b);
       }, 0)
     );
-  }, [massing, rooms, project.activeFloor]);
+  }, [visibleMassing, rooms, project.activeFloor]);
   const massingNetSqFt = Math.round(massingNetSqM * SQFT_PER_SQM);
   const massingBuiltUp = Math.round(massingNetSqFt * WALL_ALLOWANCE_FACTOR);
   const areaSummary = useMemo(() => getClientTargetSummary(site, rooms, project.cad), [site, rooms, project.cad]);
@@ -315,7 +342,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   const occupiedGfIds = useMemo(() => {
     const s = new Set<string>();
     if (!hasGroundRefs) return s;
-    for (const b of massing) {
+    for (const b of visibleMassing) {
       const an = analyzeBlockAgainstGround(b, gfRefs);
       if (an.bestRoom && an.overlapPct >= 45) s.add(an.bestRoom.id);
     }
@@ -370,7 +397,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
       gfRefs.wallLinesY.forEach((ly) => refY.push({ pos: ly, isGf: true }));
     }
 
-    for (const o of massing) {
+    for (const o of visibleMassing) {
       if (o.roomId === roomId) continue;
       refX.push({ pos: o.xM, isGf: false }, { pos: round2(o.xM + o.wM), isGf: false });
       refY.push({ pos: o.yM, isGf: false }, { pos: round2(o.yM + o.hM), isGf: false });
@@ -1078,7 +1105,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
             )}
 
             {/* Proportional Room Shapes (Rectangles, L-Shapes, U-Shapes, T-Shapes, Chamfers & Custom Polygons!) */}
-            {massing.map((b) => {
+            {visibleMassing.map((b) => {
               const r = rooms.find((rm) => rm.id === b.roomId);
               if (!r) return null;
               const zm = ZONE_META[r.zone];
@@ -1334,8 +1361,8 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
 
             {/* Adjacency Flow Verification Overlay */}
             {showAdjacency &&
-              massing.map((a, i) =>
-                massing.slice(i + 1).map((b) => {
+              visibleMassing.map((a, i) =>
+                visibleMassing.slice(i + 1).map((b) => {
                   const rel = matrix[makeMatrixKey(a.roomId, b.roomId)];
                   if (!rel) return null;
                   const touching = blocksTouch(a, b);
@@ -1447,7 +1474,7 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
         {/* Bottom Status Bar */}
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-600">
           <div className="flex flex-wrap items-center gap-3">
-            <span>Blocks: <strong>{massing.length}</strong></span>
+            <span>Active: <strong>{visibleMassing.length}</strong>{hiddenMassing.length > 0 ? ` (${hiddenMassing.length} hidden)` : ''}</span>
             <span>
               {isFirstFloor ? 'FF' : 'GF'} Net: <strong>{massingNetSqFt.toLocaleString()} sf</strong> ({massingNetSqM} m²) · Est. Built-Up:{' '}
               <strong className="text-emerald-700">~{massingBuiltUp.toLocaleString()} sf</strong>
@@ -1525,15 +1552,24 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
           <div className="flex items-center justify-between border-b border-slate-100 pb-2">
             <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Block Dimensions</h3>
             {selectedBlock && (
-              <button
-                onClick={() => patchSelected({ locked: !selectedBlock.locked })}
-                className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold ${
-                  selectedBlock.locked ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-slate-200 text-slate-600'
-                }`}
-              >
-                {selectedBlock.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
-                {selectedBlock.locked ? 'Locked' : 'Unlocked'}
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => toggleHideRoom(selectedBlock.roomId, true)}
+                  className="flex items-center gap-1 rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700"
+                  title="Shelve this room for now (excluded from area & next stages; restore anytime)"
+                >
+                  <EyeOff className="h-3 w-3" /> Hide
+                </button>
+                <button
+                  onClick={() => patchSelected({ locked: !selectedBlock.locked })}
+                  className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                    selectedBlock.locked ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-slate-200 text-slate-600'
+                  }`}
+                >
+                  {selectedBlock.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                  {selectedBlock.locked ? 'Locked' : 'Unlocked'}
+                </button>
+              </div>
             )}
           </div>
 
@@ -1854,6 +1890,41 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
             </div>
           )}
         </div>
+
+        {/* HIDDEN / SHELVED ROOMS DRAWER (Add Back Anytime!) */}
+        {hiddenMassing.length > 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-amber-950">
+                <EyeOff className="h-3.5 w-3.5 text-amber-700" /> Hidden Rooms ({hiddenMassing.length})
+              </span>
+              <span className="font-mono text-[9.5px] text-amber-800">Excluded from area</span>
+            </div>
+            <div className="max-h-[130px] space-y-1 overflow-y-auto pr-0.5">
+              {hiddenMassing.map((hb) => {
+                const rm = rooms.find((r) => r.id === hb.roomId);
+                if (!rm) return null;
+                return (
+                  <div
+                    key={hb.roomId}
+                    className="flex items-center justify-between rounded border border-amber-200 bg-white px-2 py-1 text-[10.5px]"
+                  >
+                    <span className="truncate font-semibold text-slate-700">
+                      {rm.number}. {rm.name}{' '}
+                      <span className="font-mono text-[9.5px] text-slate-400">({getShapeAreaSqFt(hb)} sf)</span>
+                    </span>
+                    <button
+                      onClick={() => toggleHideRoom(hb.roomId, false)}
+                      className="shrink-0 rounded bg-teal-700 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-teal-800"
+                    >
+                      + Restore
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* PRIMARY NEXT CTA -> STAGE 04: STRUCTURAL GRID, WALLS & OPENINGS */}
         <button

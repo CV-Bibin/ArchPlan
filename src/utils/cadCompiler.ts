@@ -470,9 +470,10 @@ function traceMergedCellsPolygon(cellList: { xM: number; yM: number; wM: number;
 // =========================================================================
 
 export function isExcludedVoidRoom(
-  r: { category?: RoomCategory; floor?: 'ground' | 'first'; isStairVoid?: boolean; excludeFromArea?: boolean },
+  r: { category?: RoomCategory; floor?: 'ground' | 'first'; isStairVoid?: boolean; excludeFromArea?: boolean; hidden?: boolean },
   activeFloor?: 'ground' | 'first'
 ): boolean {
+  if (r.hidden) return true;
   if (r.excludeFromArea === false) return false;
   if (r.excludeFromArea === true || r.isStairVoid === true) return true;
   // On First / Upper Floor, staircase footprint was already counted on Ground Floor — exclude automatically!
@@ -579,6 +580,7 @@ export function syncMassingWithRooms(
       ...b,
       isStairVoid: rm.isStairVoid ?? b.isStairVoid,
       excludeFromArea: rm.excludeFromArea ?? b.excludeFromArea,
+      hidden: rm.hidden ?? b.hidden,
     });
   }
 
@@ -635,7 +637,7 @@ export function syncCADWithRooms(
   const nextRooms: PlanRoomZone[] = [];
   for (const r of cad.rooms) {
     const src = roomMap.get(r.id);
-    if (!src) {
+    if (!src || src.hidden) {
       changed = true;
       continue;
     }
@@ -1047,16 +1049,19 @@ export function buildRoomsAndWallsFromGrid(
     if ((rA?.id || null) === (rB?.id || null)) return; // same room or both empty -> NO wall!
     const isExterior = !rA || !rB;
     const onlyRoom = rA || rB;
+    const isBalconyExt = isExterior && onlyRoom?.category === 'balcony';
     const isOpenPorchOrSitout =
       isExterior && onlyRoom && (onlyRoom.category === 'car_porch' || onlyRoom.category === 'sitout');
     const isWestFace = isExterior && Math.abs(x1 - x2) < 0.02 && Math.abs(x1 - minHouseX) < 0.05;
     const isEastFace = isExterior && Math.abs(x1 - x2) < 0.02 && Math.abs(x1 - maxHouseX) < 0.05;
 
     // West sun buffer applies to West side (left edge when North is up)
-    const isWestBuffer = isWestFace && site.westBufferEnabled && !isOpenPorchOrSitout && onlyRoom?.category !== 'courtyard';
+    const isWestBuffer = isWestFace && site.westBufferEnabled && !isOpenPorchOrSitout && !isBalconyExt && onlyRoom?.category !== 'courtyard';
     const isCourtyardEdge = (rA?.category === 'courtyard' || rB?.category === 'courtyard') && !isExterior;
 
-    const type: WallSegment['type'] = isOpenPorchOrSitout
+    const type: WallSegment['type'] = isBalconyExt
+      ? 'railing'
+      : isOpenPorchOrSitout
       ? 'low'
       : isWestBuffer
       ? 'cavity'
@@ -1065,7 +1070,7 @@ export function buildRoomsAndWallsFromGrid(
       : isExterior
       ? 'exterior'
       : 'interior';
-    const thicknessM = type === 'cavity' ? 0.3 : type === 'exterior' ? 0.23 : 0.115;
+    const thicknessM = type === 'railing' ? 0.08 : type === 'cavity' ? 0.3 : type === 'exterior' ? 0.23 : 0.115;
 
     void isEastFace;
     walls.push({
@@ -1075,9 +1080,10 @@ export function buildRoomsAndWallsFromGrid(
       x2: round2(x2),
       y2: round2(y2),
       thicknessM,
-      heightM: type === 'low' ? 0.45 : 3.0,
+      heightM: type === 'railing' ? 1.05 : type === 'low' ? 0.45 : 3.0,
       type,
-      material: type === 'cavity' ? 'porotherm' : type === 'exterior' ? 'laterite' : type === 'low' ? 'laterite' : 'brick',
+      material: type === 'railing' ? 'railing' : type === 'cavity' ? 'porotherm' : type === 'exterior' ? 'laterite' : type === 'low' ? 'laterite' : 'brick',
+      ...(type === 'railing' ? { railingStyle: 'glass_wood' as const } : {}),
     });
   };
 
@@ -1162,7 +1168,7 @@ export function autoPlaceOpeningsOnWalls(
   const minX = cad.walls.length ? Math.min(...cad.walls.flatMap((w) => [w.x1, w.x2])) : 0;
 
   for (const w of cad.walls) {
-    if (w.type === 'low' || w.type === 'jali') continue;
+    if (w.type === 'low' || w.type === 'jali' || w.type === 'railing') continue;
     const len = wallLength(w);
     if (len < 0.9) continue;
 
@@ -1336,6 +1342,287 @@ export function compileBubblesToCAD(
   return { ...walled, openings };
 }
 
+
+// =========================================================================
+// STAGE 04/05 INTELLIGENT WALL-GRAPH TOPOLOGY, BOUNDARY & SITOUT AREA ENGINE
+// =========================================================================
+
+export interface WallTopologyReport {
+  hasWalls: boolean;
+  /** True enclosed net floor area (m²) measured directly inside actual drafted walls (deducts stair voids & cutouts!) */
+  enclosedNetSqM: number;
+  enclosedNetSqFt: number;
+  /** Semi-open area (sitout / balcony / car porch) enclosed by low walls or railings */
+  semiOpenSqM: number;
+  semiOpenSqFt: number;
+  /** Actual drafted wall footprint area (m² & sq.ft) */
+  wallFootprintSqM: number;
+  wallFootprintSqFt: number;
+  /** Total built-up = enclosedNet + semiOpen + wallFootprint */
+  totalBuiltUpSqFt: number;
+  boundaryWallIds: string[];
+  interiorWallIds: string[];
+  sitoutEdgeWallIds: string[];
+  railingWallIds: string[];
+  /** True if exterior flood-fill leaked into the entire canvas (means outer walls have an open gap!) */
+  hasOpenGap: boolean;
+}
+
+const SEMI_OPEN_CATS = new Set<RoomCategory>(['sitout', 'balcony', 'car_porch', 'courtyard']);
+
+/**
+ * Flood-fills from outside the drafted wall graph at ~0.12m precision to determine:
+ * 1. Exact enclosed area bounded by the user's ACTUAL Stage 04 walls (even after manual add/delete/split/custom shapes!)
+ * 2. True outer boundary walls vs. interior partitions vs. semi-open sitout/balcony/porch edges.
+ */
+export function analyzeWallTopologyAndArea(
+  cad: CADFloorPlan,
+  activeFloor?: 'ground' | 'first'
+): WallTopologyReport {
+  const walls = cad.walls || [];
+  if (walls.length < 3) {
+    return {
+      hasWalls: walls.length > 0,
+      enclosedNetSqM: 0,
+      enclosedNetSqFt: 0,
+      semiOpenSqM: 0,
+      semiOpenSqFt: 0,
+      wallFootprintSqM: 0,
+      wallFootprintSqFt: 0,
+      totalBuiltUpSqFt: 0,
+      boundaryWallIds: [],
+      interiorWallIds: [],
+      sitoutEdgeWallIds: [],
+      railingWallIds: walls.filter((w) => w.type === 'railing').map((w) => w.id),
+      hasOpenGap: walls.length > 0,
+    };
+  }
+
+  const xs = walls.flatMap((w) => [w.x1, w.x2]);
+  const ys = walls.flatMap((w) => [w.y1, w.y2]);
+  const pad = 0.6;
+  const minX = Math.min(...xs) - pad;
+  const maxX = Math.max(...xs) + pad;
+  const minY = Math.min(...ys) - pad;
+  const maxY = Math.max(...ys) + pad;
+
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  const cell = Math.max(0.12, Math.min(0.25, Math.max(spanX, spanY) / 145));
+  const cols = Math.ceil(spanX / cell) + 1;
+  const rows = Math.ceil(spanY / cell) + 1;
+  const total = cols * rows;
+
+  const grid = new Uint8Array(total);
+  const markWall = (wx1: number, wy1: number, wx2: number, wy2: number) => {
+    const dist = Math.hypot(wx2 - wx1, wy2 - wy1);
+    const steps = Math.max(2, Math.ceil(dist / (cell * 0.45)));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const x = wx1 + (wx2 - wx1) * t;
+      const y = wy1 + (wy2 - wy1) * t;
+      const gx = Math.round((x - minX) / cell);
+      const gy = Math.round((y - minY) / cell);
+      if (gx >= 0 && gx < cols && gy >= 0 && gy < rows) {
+        grid[gy * cols + gx] = 1;
+      }
+    }
+  };
+
+  for (const w of walls) {
+    markWall(w.x1, w.y1, w.x2, w.y2);
+  }
+
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+  const enqueue = (gx: number, gy: number) => {
+    const idx = gy * cols + gx;
+    if (grid[idx] === 0) {
+      grid[idx] = 2;
+      queue[tail++] = idx;
+    }
+  };
+  for (let gx = 0; gx < cols; gx++) {
+    enqueue(gx, 0);
+    enqueue(gx, rows - 1);
+  }
+  for (let gy = 0; gy < rows; gy++) {
+    enqueue(0, gy);
+    enqueue(cols - 1, gy);
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const gx = idx % cols;
+    const gy = (idx - gx) / cols;
+    if (gx > 0 && grid[idx - 1] === 0) { grid[idx - 1] = 2; queue[tail++] = idx - 1; }
+    if (gx + 1 < cols && grid[idx + 1] === 0) { grid[idx + 1] = 2; queue[tail++] = idx + 1; }
+    if (gy > 0 && grid[idx - cols] === 0) { grid[idx - cols] = 2; queue[tail++] = idx - cols; }
+    if (gy + 1 < rows && grid[idx + cols] === 0) { grid[idx + cols] = 2; queue[tail++] = idx + cols; }
+  }
+
+  const isOutsideAt = (x: number, y: number): boolean => {
+    const gx = Math.round((x - minX) / cell);
+    const gy = Math.round((y - minY) / cell);
+    if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return true;
+    return grid[gy * cols + gx] === 2;
+  };
+
+  const voidPolys = cad.rooms
+    .filter((r) => isExcludedVoidRoom(r, activeFloor))
+    .map((r) => getShapePolygon(r));
+  const cutoutPolys = (cad.cutouts || [])
+    .filter((ct) => ct.excludeFromArea !== false)
+    .map((ct) => getShapePolygon(ct));
+  const semiOpenRooms = cad.rooms
+    .filter((r) => !isExcludedVoidRoom(r, activeFloor) && SEMI_OPEN_CATS.has(r.category))
+    .map((r) => ({ room: r, poly: getShapePolygon(r) }));
+
+  let enclosedCells = 0;
+  let semiOpenCells = 0;
+  const cellArea = cell * cell;
+
+  for (let gy = 0; gy < rows; gy++) {
+    const py = minY + gy * cell;
+    for (let gx = 0; gx < cols; gx++) {
+      if (grid[gy * cols + gx] !== 0) continue;
+      const px = minX + gx * cell;
+      if (voidPolys.some((p) => pointInPolygon(px, py, p))) continue;
+      if (cutoutPolys.some((p) => pointInPolygon(px, py, p))) continue;
+      if (semiOpenRooms.some((sr) => pointInPolygon(px, py, sr.poly))) {
+        semiOpenCells++;
+      } else {
+        enclosedCells++;
+      }
+    }
+  }
+
+  const hasOpenGap = enclosedCells + semiOpenCells < 4;
+
+  const boundaryWallIds: string[] = [];
+  const interiorWallIds: string[] = [];
+  const sitoutEdgeWallIds: string[] = [];
+  const railingWallIds: string[] = [];
+
+  const roomAt = (px: number, py: number) =>
+    cad.rooms.find((r) => pointInPolygon(px, py, getShapePolygon(r))) || null;
+
+  for (const w of walls) {
+    if (w.type === 'railing') railingWallIds.push(w.id);
+    const len = wallLength(w) || 1;
+    const mx = (w.x1 + w.x2) / 2;
+    const my = (w.y1 + w.y2) / 2;
+    const nx = -(w.y2 - w.y1) / len;
+    const ny = (w.x2 - w.x1) / len;
+    const probe = Math.max(cell * 1.45, 0.24);
+    const outA = isOutsideAt(mx + nx * probe, my + ny * probe);
+    const outB = isOutsideAt(mx - nx * probe, my - ny * probe);
+
+    if (outA !== outB) {
+      const inX = outA ? mx - nx * probe : mx + nx * probe;
+      const inY = outA ? my - ny * probe : my + ny * probe;
+      const inRoom = roomAt(inX, inY);
+      if (inRoom && SEMI_OPEN_CATS.has(inRoom.category)) {
+        sitoutEdgeWallIds.push(w.id);
+      } else {
+        boundaryWallIds.push(w.id);
+      }
+    } else if (!outA && !outB) {
+      interiorWallIds.push(w.id);
+    } else {
+      const rA = roomAt(mx + nx * probe, my + ny * probe);
+      const rB = roomAt(mx - nx * probe, my - ny * probe);
+      if ((rA && SEMI_OPEN_CATS.has(rA.category)) || (rB && SEMI_OPEN_CATS.has(rB.category))) {
+        sitoutEdgeWallIds.push(w.id);
+      } else {
+        boundaryWallIds.push(w.id);
+      }
+    }
+  }
+
+  const enclosedNetSqM = round2(enclosedCells * cellArea);
+  const semiOpenSqM = round2(semiOpenCells * cellArea);
+  const wallFootprintSqM = round2(
+    walls.reduce((s, w) => s + wallLength(w) * (w.type === 'railing' ? 0.08 : w.thicknessM), 0) * 0.92
+  );
+  const enclosedNetSqFt = Math.round(enclosedNetSqM * SQFT_PER_SQM);
+  const semiOpenSqFt = Math.round(semiOpenSqM * SQFT_PER_SQM);
+  const wallFootprintSqFt = Math.round(wallFootprintSqM * SQFT_PER_SQM);
+
+  return {
+    hasWalls: true,
+    enclosedNetSqM,
+    enclosedNetSqFt,
+    semiOpenSqM,
+    semiOpenSqFt,
+    wallFootprintSqM,
+    wallFootprintSqFt,
+    totalBuiltUpSqFt: enclosedNetSqFt + semiOpenSqFt + wallFootprintSqFt,
+    boundaryWallIds,
+    interiorWallIds,
+    sitoutEdgeWallIds,
+    railingWallIds,
+    hasOpenGap,
+  };
+}
+
+/**
+ * Automatically classifies all drafted walls using live flood-fill topology:
+ * - Outer perimeter walls -> Exterior 230mm (or West 300mm cavity if westBufferEnabled)
+ * - Outer balcony edges -> Railing (Glass+Wood)
+ * - Outer sitout / car porch edges -> Low Curb (preserves Railing if user chose railing!)
+ * - Interior shared walls -> Interior 115mm (preserves Railing / Jali if manually chosen!)
+ */
+export function autoClassifyBoundaryWalls(
+  site: SiteConfig,
+  cad: CADFloorPlan,
+  activeFloor?: 'ground' | 'first'
+): { walls: WallSegment[]; report: WallTopologyReport } {
+  const report = analyzeWallTopologyAndArea(cad, activeFloor);
+  if (!cad.walls.length) return { walls: cad.walls, report };
+
+  const bndSet = new Set(report.boundaryWallIds);
+  const sitSet = new Set(report.sitoutEdgeWallIds);
+  const intSet = new Set(report.interiorWallIds);
+  const minX = Math.min(...cad.walls.flatMap((w) => [w.x1, w.x2]));
+
+  const roomAt = (px: number, py: number) =>
+    cad.rooms.find((r) => pointInPolygon(px, py, getShapePolygon(r))) || null;
+
+  const updated = cad.walls.map((w) => {
+    if (w.type === 'jali') return w;
+    if (sitSet.has(w.id)) {
+      if (w.type === 'railing') return w;
+      const len = wallLength(w) || 1;
+      const mx = (w.x1 + w.x2) / 2;
+      const my = (w.y1 + w.y2) / 2;
+      const nx = -(w.y2 - w.y1) / len;
+      const ny = (w.x2 - w.x1) / len;
+      const rm = roomAt(mx + nx * 0.25, my + ny * 0.25) || roomAt(mx - nx * 0.25, my - ny * 0.25);
+      if (rm?.category === 'balcony') {
+        return { ...w, type: 'railing' as const, thicknessM: 0.08, heightM: 1.05, material: 'railing' as const, railingStyle: w.railingStyle || 'glass_wood' };
+      }
+      return { ...w, type: 'low' as const, thicknessM: 0.115, heightM: 0.45, material: 'laterite' as const };
+    }
+    if (bndSet.has(w.id)) {
+      if (w.type === 'railing') return w;
+      const isWest = Math.abs(w.x1 - w.x2) < 0.04 && Math.abs(w.x1 - minX) < 0.08;
+      if (isWest && site.westBufferEnabled) {
+        return { ...w, type: 'cavity' as const, thicknessM: 0.3, heightM: 3.0, material: 'porotherm' as const };
+      }
+      return { ...w, type: 'exterior' as const, thicknessM: 0.23, heightM: 3.0, material: 'laterite' as const };
+    }
+    if (intSet.has(w.id)) {
+      if (w.type === 'railing' || w.type === 'low') return w;
+      return { ...w, type: 'interior' as const, thicknessM: 0.115, heightM: 3.0, material: 'brick' as const };
+    }
+    return w;
+  });
+
+  return { walls: updated, report };
+}
+
 export function getCADMetrics(cad: CADFloorPlan) {
   const extWallM = cad.walls.filter((w) => w.type === 'exterior').reduce((s, w) => s + wallLength(w), 0);
   const cavWallM = cad.walls.filter((w) => w.type === 'cavity').reduce((s, w) => s + wallLength(w), 0);
@@ -1346,9 +1633,17 @@ export function getCADMetrics(cad: CADFloorPlan) {
   const grossWallSqM = (extWallM + cavWallM + intWallM) * 3.0 + lowWallM * 0.45;
   const netWallSqM = Math.max(0, grossWallSqM - openingAreaSqM);
 
-  const carpetSqM = getEffectiveFloorAreaSqM(cad.rooms, cad.cutouts).netSlabSqM;
+  const railingWallM = cad.walls.filter((w) => w.type === 'railing').reduce((s, w) => s + wallLength(w), 0);
+  const topo = analyzeWallTopologyAndArea(cad);
+  const roomNetSqM = getEffectiveFloorAreaSqM(cad.rooms, cad.cutouts).netSlabSqM;
+  const wallTracedNetSqM = !topo.hasOpenGap && topo.enclosedNetSqM + topo.semiOpenSqM > 1.5
+    ? round2(topo.enclosedNetSqM + topo.semiOpenSqM)
+    : roomNetSqM;
+  const carpetSqM = cad.walls.length >= 3 && !topo.hasOpenGap ? wallTracedNetSqM : roomNetSqM;
   const carpetSqFt = Math.round(carpetSqM * 10.7639);
-  const estBuiltUpSqFt = Math.round(carpetSqFt * 1.12);
+  const estBuiltUpSqFt = cad.walls.length >= 3 && !topo.hasOpenGap
+    ? topo.totalBuiltUpSqFt
+    : Math.round(carpetSqFt * 1.12);
 
   const sortedX = [...cad.gridsX].sort((a, b) => a.posM - b.posM);
   const sortedY = [...cad.gridsY].sort((a, b) => a.posM - b.posM);
@@ -1372,6 +1667,10 @@ export function getCADMetrics(cad: CADFloorPlan) {
     cavWallM: round2(cavWallM),
     intWallM: round2(intWallM),
     lowWallM: round2(lowWallM),
+    railingWallM: round2(railingWallM),
+    enclosedNetSqFt: topo.enclosedNetSqFt,
+    semiOpenSqFt: topo.semiOpenSqFt,
+    hasOpenGap: topo.hasOpenGap,
     netWallSqM: round2(netWallSqM),
     openingAreaSqM: round2(openingAreaSqM),
     carpetSqM: round2(carpetSqM),
@@ -1547,7 +1846,12 @@ export function getClientTargetSummary(
     cadZoneTotals[r.zone] = (cadZoneTotals[r.zone] || 0) + Math.round(aM * SQFT_PER_SQM);
   }
   const cutoutDeductM = computeCutoutDeductionSqM(cad.rooms, cad.cutouts);
-  cadCarpetSqM = Math.max(0, round2(cadCarpetSqM - cutoutDeductM));
+  const roomDerivedCarpetSqM = Math.max(0, round2(cadCarpetSqM - cutoutDeductM));
+  const topo = cad.walls.length >= 3 ? analyzeWallTopologyAndArea(cad) : null;
+  cadCarpetSqM =
+    topo && !topo.hasOpenGap && topo.enclosedNetSqM + topo.semiOpenSqM > 1.5
+      ? round2(topo.enclosedNetSqM + topo.semiOpenSqM)
+      : roomDerivedCarpetSqM;
   const cadCarpetSqFt = Math.round(cadCarpetSqM * SQFT_PER_SQM);
   // Real engineering wall footprint area from drafted walls (with 8% junction deduction) when walls exist!
   const rawWallFootprintSqM = cad.walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92;
@@ -1838,8 +2142,11 @@ export function createGridFromMassing(
   massing: MassingBlock[],
   existingTrees?: LandscapeTree[]
 ): CADFloorPlan {
-  if (!massing.length) {
-    return createGridOverBubbles(site, rooms, existingTrees);
+  const hiddenIds = new Set(rooms.filter((r) => r.hidden).map((r) => r.id));
+  const activeMassing = massing.filter((b) => !b.hidden && !hiddenIds.has(b.roomId));
+  const activeRooms = rooms.filter((r) => !r.hidden);
+  if (!activeMassing.length) {
+    return createGridOverBubbles(site, activeRooms, existingTrees);
   }
 
   const houseW = Math.max(4.5, round2(site.houseWidthM || 10));
@@ -1857,8 +2164,8 @@ export function createGridFromMassing(
   };
 
   // Extract ALL polygon vertex coordinates so L-shape / U-shape / T-shape inner steps become exact grid lines!
-  const rawX = mergeCoords([0, houseW, ...massing.flatMap((b) => getShapePolygon(b).map((p) => p[0]))], 0.22);
-  const rawY = mergeCoords([0, houseH, ...massing.flatMap((b) => getShapePolygon(b).map((p) => p[1]))], 0.22);
+  const rawX = mergeCoords([0, houseW, ...activeMassing.flatMap((b) => getShapePolygon(b).map((p) => p[0]))], 0.22);
+  const rawY = mergeCoords([0, houseH, ...activeMassing.flatMap((b) => getShapePolygon(b).map((p) => p[1]))], 0.22);
 
   const now = Date.now();
   const { gridsX, gridsY } = relabelGrids(
@@ -1873,7 +2180,7 @@ export function createGridFromMassing(
       const cx = (gridsX[ix].posM + gridsX[ix + 1].posM) / 2;
       const cy = (gridsY[iy].posM + gridsY[iy + 1].posM) / 2;
       const key = `${gridsX[ix].id}::${gridsY[iy].id}`;
-      const owner = massing.find((b) => {
+      const owner = activeMassing.find((b) => {
         if (b.polygon && b.polygon.length >= 3) return pointInPolygon(cx, cy, b.polygon);
         return cx >= b.xM - 0.02 && cx <= b.xM + b.wM + 0.02 && cy >= b.yM - 0.02 && cy <= b.yM + b.hM + 0.02;
       });
@@ -1928,8 +2235,9 @@ export function buildCADDirectlyFromMassing(
   const planRooms: PlanRoomZone[] = [];
 
   for (const b of massing) {
+    if (b.hidden) continue;
     const r = rooms.find((rm) => rm.id === b.roomId);
-    if (!r) continue;
+    if (!r || r.hidden) continue;
     const pts = b.polygon && b.polygon.length >= 3 ? b.polygon : undefined;
     planRooms.push({
       id: r.id,
@@ -1985,18 +2293,20 @@ export function buildCADDirectlyFromMassing(
     const rA = findRoomAt(mx + nx * 0.2, my + ny * 0.2);
     const rB = findRoomAt(mx - nx * 0.2, my - ny * 0.2);
     const isExterior = e.count === 1 && (!rA || !rB);
-    const isLow = (isExterior && (e.roomCat === 'car_porch' || e.roomCat === 'sitout')) || rA?.category === 'courtyard' || rB?.category === 'courtyard';
-    const type: WallSegment['type'] = isLow ? 'low' : isExterior ? 'exterior' : 'interior';
+    const isBalconyExt = isExterior && e.roomCat === 'balcony';
+    const isLow = !isBalconyExt && ((isExterior && (e.roomCat === 'car_porch' || e.roomCat === 'sitout')) || rA?.category === 'courtyard' || rB?.category === 'courtyard');
+    const type: WallSegment['type'] = isBalconyExt ? 'railing' : isLow ? 'low' : isExterior ? 'exterior' : 'interior';
     walls.push({
       id: `pw-${wNum++}`,
       x1: e.x1,
       y1: e.y1,
       x2: e.x2,
       y2: e.y2,
-      thicknessM: type === 'exterior' ? 0.23 : 0.115,
-      heightM: type === 'low' ? 0.45 : 3.0,
+      thicknessM: type === 'railing' ? 0.08 : type === 'exterior' ? 0.23 : 0.115,
+      heightM: type === 'railing' ? 1.05 : type === 'low' ? 0.45 : 3.0,
       type,
-      material: type === 'exterior' ? 'laterite' : 'brick',
+      material: type === 'railing' ? 'railing' : type === 'exterior' ? 'laterite' : 'brick',
+      ...(type === 'railing' ? { railingStyle: 'glass_wood' as const } : {}),
     });
   });
 
@@ -2041,8 +2351,9 @@ export function derivePlanRoomsForCAD(
   if (massing && massing.length > 0) {
     const out: PlanRoomZone[] = [];
     for (const b of massing) {
+      if (b.hidden) continue;
       const r = rooms.find((rm) => rm.id === b.roomId);
-      if (!r) continue;
+      if (!r || r.hidden) continue;
       out.push({
         id: r.id,
         number: r.number,

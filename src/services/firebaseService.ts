@@ -172,7 +172,7 @@ function estimateTotalBuiltUp(project: ProjectState): number {
       const rmMap = new Map(rooms.map((r) => [r.id, r]));
       const m2 = massing.reduce((s, b) => {
         const rm = rmMap.get(b.roomId);
-        if (isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? fl, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, fl)) return s;
+        if (b.hidden || rm?.hidden || isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? fl, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, fl)) return s;
         return s + getShapeAreaSqM(b);
       }, 0);
       return Math.round(m2 * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);

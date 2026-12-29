@@ -95,6 +95,7 @@ export interface RoomNode {
   vy?: number;
   isStairVoid?: boolean;
   excludeFromArea?: boolean;
+  hidden?: boolean; // shelved in Stage 03 so user can add back later
 }
 
 export interface SketchStroke {
@@ -138,6 +139,7 @@ export interface MassingBlock {
   locked?: boolean;
   isStairVoid?: boolean;
   excludeFromArea?: boolean;
+  hidden?: boolean; // shelved in Stage 03 so user can add back later
 }
 
 export interface LayoutSnapshot {
@@ -166,8 +168,8 @@ export interface StructuralColumn {
   shape: 'rect' | 'round';
 }
 
-export type WallType = 'exterior' | 'interior' | 'cavity' | 'low' | 'jali';
-export type WallMaterial = 'laterite' | 'brick' | 'porotherm' | 'solid_block' | 'glass' | 'jali';
+export type WallType = 'exterior' | 'interior' | 'cavity' | 'low' | 'jali' | 'railing';
+export type WallMaterial = 'laterite' | 'brick' | 'porotherm' | 'solid_block' | 'glass' | 'jali' | 'railing';
 
 export interface WallSegment {
   id: string;
@@ -179,6 +181,7 @@ export interface WallSegment {
   heightM: number;
   type: WallType;
   material: WallMaterial;
+  railingStyle?: HandrailStyle;
 }
 
 export type OpeningType = 'main_door' | 'door' | 'sliding_door' | 'arch' | 'window' | 'ventilator' | 'jali_screen';
