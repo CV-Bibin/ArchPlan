@@ -22,6 +22,7 @@ import {
   Plus,
   Droplets,
   Shapes,
+  PenTool,
 } from 'lucide-react';
 import {
   FloorDesignData,
@@ -51,6 +52,7 @@ import {
   getShapeAreaSqM,
   getShapePolygon,
   GroundRoomRef,
+  isExcludedVoidRoom,
   makePresetPolygon,
   normalizeBlockFromPolygon,
   polygonCentroid,
@@ -98,6 +100,11 @@ const SHAPE_PRESET_BTNS: { kind: RoomShapeKind; label: string }[] = [
   { kind: 'u_shape', label: 'U-Shape' },
   { kind: 't_shape', label: 'T-Shape' },
   { kind: 'chamfer', label: 'Chamfer' },
+  { kind: 'circle', label: 'Circle' },
+  { kind: 'semicircle', label: 'Arch Bay' },
+  { kind: 'triangle', label: 'Triangle' },
+  { kind: 'trapezoid', label: 'Inclined' },
+  { kind: 'octagon', label: 'Octagon' },
 ];
 
 const QUICK_FF_SPACES: { label: string; category: RoomCategory; zone: RoomZone }[] = [
@@ -127,6 +134,9 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [vertexEditMode, setVertexEditMode] = useState<boolean>(false);
+  const [drawPolyRoomId, setDrawPolyRoomId] = useState<string | null>(null);
+  const [draftPolyPts, setDraftPolyPts] = useState<[number, number][]>([]);
+  const [cursorPt, setCursorPt] = useState<[number, number] | null>(null);
   const [snapStep, setSnapStep] = useState<number>(0.15);
   const [unit, setUnit] = useState<'m' | 'ft'>('m');
   const [showBubbles, setShowBubbles] = useState(!isFirstFloor);
@@ -277,10 +287,24 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
     return (hGap <= tol && overlapY > 0.35) || (vGap <= tol && overlapX > 0.35);
   };
 
-  const massingNetSqM = useMemo(
-    () => round2(massing.reduce((s, b) => s + getShapeAreaSqM(b), 0)),
-    [massing]
-  );
+  const massingNetSqM = useMemo(() => {
+    const rmMap = new Map(rooms.map((r) => [r.id, r]));
+    return round2(
+      massing.reduce((s, b) => {
+        const rm = rmMap.get(b.roomId);
+        const isVoid = isExcludedVoidRoom(
+          {
+            category: rm?.category,
+            floor: rm?.floor ?? project.activeFloor,
+            isStairVoid: b.isStairVoid ?? rm?.isStairVoid,
+            excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea,
+          },
+          project.activeFloor
+        );
+        return isVoid ? s : s + getShapeAreaSqM(b);
+      }, 0)
+    );
+  }, [massing, rooms, project.activeFloor]);
   const massingNetSqFt = Math.round(massingNetSqM * SQFT_PER_SQM);
   const massingBuiltUp = Math.round(massingNetSqFt * WALL_ALLOWANCE_FACTOR);
   const areaSummary = useMemo(() => getClientTargetSummary(site, rooms, project.cad), [site, rooms, project.cad]);
@@ -421,8 +445,12 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!dragOp) return;
     const p = toMeters(e);
+    if (drawPolyRoomId) {
+      setCursorPt([snapValue(p.xM, snapStep || 0.05), snapValue(p.yM, snapStep || 0.05)]);
+      return;
+    }
+    if (!dragOp) return;
 
     if (dragOp.kind === 'move') {
       const blk = massing.find((b) => b.roomId === dragOp.roomId);
@@ -712,6 +740,25 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
     );
   };
 
+  const finishDraftPolygon = (ptsToSave?: [number, number][]) => {
+    const pts = ptsToSave || draftPolyPts;
+    if (!drawPolyRoomId || pts.length < 3) {
+      setDrawPolyRoomId(null);
+      setDraftPolyPts([]);
+      return;
+    }
+    commitMassing((prev) =>
+      prev.map((b) =>
+        b.roomId === drawPolyRoomId ? normalizeBlockFromPolygon({ ...b, shapeKind: 'custom' }, pts) : b
+      )
+    );
+    setSelectedId(drawPolyRoomId);
+    setVertexEditMode(true);
+    setDrawPolyRoomId(null);
+    setDraftPolyPts([]);
+    onNotify?.(`Applied custom ${pts.length}-point polygon shape with exact Shoelace floor area!`);
+  };
+
   const topCompass = compassAtScreenAngle(0, northAngle);
   const bottomCompass = compassAtScreenAngle(180, northAngle);
   const leftCompass = compassAtScreenAngle(270, northAngle);
@@ -859,8 +906,26 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
           <svg
             ref={svgRef}
             viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
-            className="h-[560px] w-full select-none touch-none"
-            onPointerDown={() => setSelectedId(null)}
+            className={`h-[560px] w-full select-none touch-none ${drawPolyRoomId ? 'cursor-crosshair' : ''}`}
+            onPointerDown={(e) => {
+              if (drawPolyRoomId) {
+                const p = toMeters(e);
+                const sx = snapValue(p.xM, snapStep || 0.05);
+                const sy = snapValue(p.yM, snapStep || 0.05);
+                if (draftPolyPts.length >= 3 && Math.hypot(sx - draftPolyPts[0][0], sy - draftPolyPts[0][1]) < 0.35) {
+                  finishDraftPolygon(draftPolyPts);
+                  return;
+                }
+                setDraftPolyPts((prev) => [...prev, [sx, sy]]);
+                return;
+              }
+              setSelectedId(null);
+            }}
+            onDoubleClick={() => {
+              if (drawPolyRoomId && draftPolyPts.length >= 3) {
+                finishDraftPolygon(draftPolyPts);
+              }
+            }}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerLeave={handlePointerUp}
@@ -1116,12 +1181,20 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
                       x={lx}
                       y={ly + 14}
                       textAnchor="middle"
-                      fill={Math.abs(diff) <= 18 ? '#047857' : '#b45309'}
+                      fill={
+                        isExcludedVoidRoom({ category: r.category, floor: r.floor ?? project.activeFloor, isStairVoid: b.isStairVoid ?? r.isStairVoid, excludeFromArea: b.excludeFromArea ?? r.excludeFromArea }, project.activeFloor)
+                          ? '#be123c'
+                          : Math.abs(diff) <= 18
+                          ? '#047857'
+                          : '#b45309'
+                      }
                       fontSize="7.5"
                       fontFamily="monospace"
                       fontWeight="800"
                     >
-                      {actualSf} sf net (~{approxBuiltSf} sf)
+                      {isExcludedVoidRoom({ category: r.category, floor: r.floor ?? project.activeFloor, isStairVoid: b.isStairVoid ?? r.isStairVoid, excludeFromArea: b.excludeFromArea ?? r.excludeFromArea }, project.activeFloor)
+                        ? `VOID (GF ${actualSf} sf · 0 FF)`
+                        : `${actualSf} sf net (~${approxBuiltSf} sf)`}
                     </text>
                     {gfCheck && rh >= 56 && (
                       <text
@@ -1343,6 +1416,31 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
                 </g>
               )
             )}
+            {/* Live Free-Draw Custom Polygon Preview */}
+            {drawPolyRoomId && draftPolyPts.length > 0 && (
+              <g className="pointer-events-none">
+                <polyline
+                  points={[...draftPolyPts, ...(cursorPt ? [cursorPt] : [])]
+                    .map(([x, y]) => `${(x * pxPerM).toFixed(1)},${(y * pxPerM).toFixed(1)}`)
+                    .join(' ')}
+                  fill="rgba(14,165,233,0.16)"
+                  stroke="#0284c7"
+                  strokeWidth="2.2"
+                  strokeDasharray="5 3"
+                />
+                {draftPolyPts.map(([px, py], i) => (
+                  <circle
+                    key={i}
+                    cx={px * pxPerM}
+                    cy={py * pxPerM}
+                    r={i === 0 ? 7 : 4.5}
+                    fill={i === 0 ? '#10b981' : '#0284c7'}
+                    stroke="#ffffff"
+                    strokeWidth="1.8"
+                  />
+                ))}
+              </g>
+            )}
           </svg>
         </div>
 
@@ -1485,11 +1583,62 @@ export const MassingBlockStep: React.FC<MassingBlockStepProps> = ({
                       );
                     })}
                   </div>
+                  <div className="flex gap-1.5 pt-0.5">
+                    {drawPolyRoomId === selectedBlock.roomId ? (
+                      <>
+                        <button
+                          onClick={() => finishDraftPolygon()}
+                          disabled={draftPolyPts.length < 3}
+                          className="flex-1 rounded bg-emerald-600 py-1 text-[10px] font-bold text-white hover:bg-emerald-700 disabled:opacity-40"
+                        >
+                          Finish Shape ({draftPolyPts.length} pts)
+                        </button>
+                        <button
+                          onClick={() => { setDrawPolyRoomId(null); setDraftPolyPts([]); }}
+                          className="rounded border border-rose-300 bg-white px-2 py-1 text-[10px] font-bold text-rose-700"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setDrawPolyRoomId(selectedBlock.roomId);
+                          setDraftPolyPts([]);
+                          onNotify?.('Click points on the canvas to trace ANY custom shape (inclined, triangle, irregular), then double-click or click the green start dot to close!');
+                        }}
+                        className="flex w-full items-center justify-center gap-1 rounded border border-sky-500 bg-white py-1 text-[10px] font-bold text-sky-900 hover:bg-sky-100"
+                      >
+                        <PenTool className="h-3 w-3" /> Draw Free Custom Polygon
+                      </button>
+                    )}
+                  </div>
                   <div className="text-[9.5px] leading-snug text-sky-900/80">
-                    Drag <strong>dark dots</strong> to move corners, click green <strong>(+)</strong> on any edge to add a corner, or <strong>double-click</strong> a corner to delete it.
+                    Supports <strong>L, U, T, Circle, Arch, Triangle, Inclined, Octagon</strong> or any free polygon. Drag dark dots, click <strong>(+)</strong> on edges, or double-click a dot to delete.
                   </div>
                 </div>
               )}
+
+              {/* Void / Open-to-Below Area Exclusion Toggle (Prevents Double-Counting Stairwells on FF!) */}
+              <label className="flex cursor-pointer items-center gap-2 rounded border border-rose-200 bg-rose-50/60 px-2.5 py-1.5 text-[10.5px] font-semibold text-rose-900">
+                <input
+                  type="checkbox"
+                  checked={isExcludedVoidRoom(
+                    { category: selectedRoom.category, floor: selectedRoom.floor ?? project.activeFloor, isStairVoid: selectedBlock.isStairVoid ?? selectedRoom.isStairVoid, excludeFromArea: selectedBlock.excludeFromArea ?? selectedRoom.excludeFromArea },
+                    project.activeFloor
+                  )}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setProject((prev) => ({
+                      ...prev,
+                      rooms: prev.rooms.map((rm) => (rm.id === selectedRoom.id ? { ...rm, excludeFromArea: checked } : rm)),
+                      massing: prev.massing.map((b) => (b.roomId === selectedBlock.roomId ? { ...b, excludeFromArea: checked } : b)),
+                    }));
+                  }}
+                  className="accent-rose-600"
+                />
+                Exclude from Floor Area (Stair Void / Double-Height)
+              </label>
 
               {/* FIRST FLOOR EXCLUSIVE: Below-Floor Wall & Exact Room Match Box! */}
               {hasGroundRefs && selectedGroundAnalysis && (

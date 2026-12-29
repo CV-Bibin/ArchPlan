@@ -27,25 +27,33 @@ import {
   RotateCcw,
   Scissors,
   Footprints,
+  Shapes,
+  PenTool,
+  Fence,
 } from 'lucide-react';
 import {
   CADFloorPlan,
+  FloorCutout,
   FloorFinish,
   GridLine,
+  HandrailStyle,
   OpeningType,
   ProjectState,
   StructuralColumn,
   WallMaterial,
   StaircaseType,
+  PlanRoomZone,
+  RoomShapeKind,
   WallOpening,
   WallSegment,
   WallType,
 } from '../types/architecture';
-import { FINISH_LABELS, ZONE_META } from '../utils/presets';
+import { DEFAULT_FINISH_BY_CAT, FINISH_LABELS, ZONE_META } from '../utils/presets';
 import {
   autoPlaceOpeningsOnWalls,
   bubbleCenterM,
   bubbleRadiusM,
+  buildCADDirectlyFromMassing,
   buildRoomsAndWallsFromGrid,
   computeGridCells,
   createGridOverBubbles,
@@ -56,6 +64,9 @@ import {
   getShapeAreaSqFt,
   getShapeAreaSqM,
   getShapePolygon,
+  isExcludedVoidRoom,
+  makePresetPolygon,
+  polygonBounds,
   polygonCentroid,
   SQFT_PER_SQM,
   pointToSegmentDist,
@@ -70,6 +81,7 @@ import { compassAtScreenAngle, makeMatrixKey, normalizeDeg } from '../utils/vast
 import { NorthCompassSVG } from './NorthCompassSVG';
 import { StaircaseSVG } from './StaircaseSVG';
 import { StaircaseStudioPanel } from './StaircaseStudioPanel';
+import { FloorCutoutSVG } from './FloorCutoutSVG';
 import { createStaircaseFromCatalog, fitStaircaseToRoom } from '../utils/staircaseEngine';
 import { autoPopulateFurnitureForCAD, fitPlotAndLandscapeToCAD } from '../utils/furnitureLibrary';
 
@@ -86,7 +98,7 @@ interface GridWallLabStepProps {
 }
 
 type SubPhase = 'grid' | 'walls' | 'openings';
-type CADTool = 'select' | 'pan' | 'gridX' | 'gridY' | 'cell' | 'segment' | 'wall' | 'split' | 'column' | 'opening' | 'staircase';
+type CADTool = 'select' | 'pan' | 'gridX' | 'gridY' | 'cell' | 'polyRoom' | 'segment' | 'wall' | 'split' | 'column' | 'opening' | 'staircase' | 'cutout';
 
 type Selection =
   | { kind: 'grid'; id: string }
@@ -96,6 +108,7 @@ type Selection =
   | { kind: 'opening'; id: string }
   | { kind: 'room'; id: string }
   | { kind: 'stair'; id: string }
+  | { kind: 'cutout'; id: string }
   | null;
 
 const OPENING_PRESETS: { type: OpeningType; tag: string; label: string; widthM: number; heightM: number; sillM: number }[] = [
@@ -169,12 +182,16 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
   const [wallStart, setWallStart] = useState<{ xM: number; yM: number } | null>(null);
   const [cursorM, setCursorM] = useState<{ xM: number; yM: number }>({ xM: 0, yM: 0 });
   const [typedLength, setTypedLength] = useState<string>('');
+  const [polyRoomTargetId, setPolyRoomTargetId] = useState<string>(rooms[0]?.id || '');
+  const [polyDraftPts, setPolyDraftPts] = useState<[number, number][]>([]);
   const [dragState, setDragState] = useState<
     | { kind: 'grid'; id: string; axis: 'x' | 'y' }
     | { kind: 'wallEnd'; id: string; end: 1 | 2 }
     | { kind: 'opening'; id: string }
     | { kind: 'stairMove'; id: string; dx: number; dy: number }
     | { kind: 'stairRotate'; id: string }
+    | { kind: 'cutoutMove'; id: string; dx: number; dy: number }
+    | { kind: 'cutoutResize'; id: string; handle: 'nw' | 'ne' | 'se' | 'sw'; orig: FloorCutout }
     | null
   >(null);
 
@@ -473,6 +490,146 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
     flash(`Built ${built.rooms.length} rooms, ${built.walls.length} walls, ${built.columns.length} cols & ${furn.length} furniture items!`);
   };
 
+  const handleBuildWallsFromShapes = () => {
+    const built = buildCADDirectlyFromMassing(site, rooms, matrix, massing, cad.trees);
+    const furn = autoPopulateFurnitureForCAD(built);
+    const fit = fitPlotAndLandscapeToCAD(site, built);
+    const nextCad: CADFloorPlan = {
+      ...built,
+      furniture: furn,
+      staircases: cad.staircases || [],
+      cutouts: cad.cutouts || [],
+      trees: fit.trees,
+      legendPos: fit.legendPos,
+      labelOffsets: {},
+    };
+    setProject((prev) => ({
+      ...prev,
+      site: { ...prev.site, plotCorners: fit.plotCorners },
+      cad: nextCad,
+    }));
+    setPhase('walls');
+    setBubbleOpacity(0.24);
+    setTool('select');
+    setSelection(null);
+    flash(`Built ${built.rooms.length} custom-shape rooms & ${built.walls.length} exact polygon walls!`);
+  };
+
+  const commitPolygonRoomShape = (roomId: string, pts: [number, number][], shapeKind: RoomShapeKind = 'custom') => {
+    const rm = rooms.find((r) => r.id === roomId);
+    if (!rm || pts.length < 3) return;
+    const b = polygonBounds(pts);
+    const areaSqM = round2(getShapeAreaSqM({ ...b, polygon: pts }));
+    const newZone: PlanRoomZone = {
+      id: rm.id,
+      number: rm.number,
+      name: rm.name,
+      category: rm.category,
+      zone: rm.zone,
+      xM: b.xM,
+      yM: b.yM,
+      wM: b.wM,
+      hM: b.hM,
+      polygon: pts,
+      shapeKind,
+      exactAreaSqM: areaSqM,
+      isStairVoid: rm.isStairVoid,
+      excludeFromArea: rm.excludeFromArea,
+      floorFinish: DEFAULT_FINISH_BY_CAT[rm.category] || 'vitrified',
+      levelM: rm.category === 'toilet' ? 0.42 : rm.category === 'sitout' ? 0.3 : 0.45,
+      showFurniture: true,
+    };
+
+    // Build perimeter walls for this custom shape (avoiding exact duplicate walls)
+    const wp = WALL_PRESETS[wallPresetIdx];
+    const newWalls: WallSegment[] = [];
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[(i + 1) % pts.length];
+      if (Math.hypot(x2 - x1, y2 - y1) < 0.12) continue;
+      const dup = cad.walls.some(
+        (w) =>
+          (Math.hypot(w.x1 - x1, w.y1 - y1) < 0.08 && Math.hypot(w.x2 - x2, w.y2 - y2) < 0.08) ||
+          (Math.hypot(w.x1 - x2, w.y1 - y2) < 0.08 && Math.hypot(w.x2 - x1, w.y2 - y1) < 0.08)
+      );
+      if (!dup) {
+        newWalls.push({
+          id: `prw-${Date.now()}-${i}`,
+          x1,
+          y1,
+          x2,
+          y2,
+          thicknessM: wp.thicknessM,
+          heightM: wp.heightM,
+          type: wp.type,
+          material: wp.material,
+        });
+      }
+    }
+
+    setProject((prev) => ({
+      ...prev,
+      massing: prev.massing.some((m) => m.roomId === rm.id)
+        ? prev.massing.map((m) => (m.roomId === rm.id ? { ...m, ...b, polygon: pts, shapeKind } : m))
+        : [...prev.massing, { roomId: rm.id, ...b, polygon: pts, shapeKind }],
+      cad: {
+        ...prev.cad,
+        rooms: [...prev.cad.rooms.filter((r) => r.id !== rm.id), newZone],
+        walls: [...prev.cad.walls, ...newWalls],
+      },
+    }));
+    setPolyDraftPts([]);
+    setSelection({ kind: 'room', id: rm.id });
+    flash(`Created ${shapeKind.toUpperCase()} room "${rm.name}" (${Math.round(areaSqM * SQFT_PER_SQM)} sq.ft exact) + ${newWalls.length} walls!`);
+  };
+
+  const handleInsertPresetShapeRoom = (kind: RoomShapeKind) => {
+    const targetId = polyRoomTargetId || rooms[0]?.id;
+    const rm = rooms.find((r) => r.id === targetId);
+    if (!rm) {
+      flash('Add a room in Stage 01 first.');
+      return;
+    }
+    const existing = massing.find((m) => m.roomId === rm.id) || cad.rooms.find((r) => r.id === rm.id);
+    const areaM2 = Math.max(4, (rm.targetSqFt || 120) / SQFT_PER_SQM);
+    const side = round2(Math.sqrt(areaM2));
+    const bx = existing ? existing.xM : round2(Math.max(0.5, houseW / 2 - side / 2));
+    const by = existing ? existing.yM : round2(Math.max(0.5, houseH / 2 - side / 2));
+    const bw = existing ? existing.wM : side;
+    const bh = existing ? existing.hM : side;
+    const poly = makePresetPolygon(kind, bx, by, bw, bh) || [
+      [bx, by],
+      [round2(bx + bw), by],
+      [round2(bx + bw), round2(by + bh)],
+      [bx, round2(by + bh)],
+    ];
+    commitPolygonRoomShape(rm.id, poly, kind);
+  };
+
+  const handleAddFloorCutout = () => {
+    const st = (cad.staircases || [])[0];
+    const wM = 2.1;
+    const hM = 2.6;
+    const xM = st ? round2(st.xM - wM / 2) : round2(houseW / 2 - wM / 2);
+    const yM = st ? round2(st.yM - hM / 2) : round2(houseH / 2 - hM / 2);
+    const newCut: FloorCutout = {
+      id: `cut-${Date.now()}`,
+      label: project.activeFloor === 'first' ? 'LANDING CUT' : 'FLOOR VOID',
+      xM,
+      yM,
+      wM,
+      hM,
+      railingEdges: [true, true, false, true],
+      railingStyle: 'glass_wood',
+      railingHeightM: 1.05,
+      excludeFromArea: true,
+    };
+    commitCAD((prev) => ({ ...prev, cutouts: [...(prev.cutouts || []), newCut] }));
+    setSelection({ kind: 'cutout', id: newCut.id });
+    setTool('cutout');
+    flash('Added manual floor slab cutout with protective handrails — drag corners to cut & click edges to toggle rails!');
+  };
+
   const handleAutoOpenings = () => {
     if (!cad.walls.length) {
       flash('Build or draw walls first before adding doors & windows.');
@@ -535,6 +692,23 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
 
     if (tool === 'pan' || e.button === 1) {
       setPanning({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
+      return;
+    }
+
+    if (tool === 'polyRoom') {
+      const sp = snapPointToGrid(raw.xM, raw.yM, 0.25);
+      let tx = sp.xM;
+      let ty = sp.yM;
+      if (ortho && polyDraftPts.length > 0) {
+        const last = polyDraftPts[polyDraftPts.length - 1];
+        if (Math.abs(tx - last[0]) >= Math.abs(ty - last[1])) ty = last[1];
+        else tx = last[0];
+      }
+      if (polyDraftPts.length >= 3 && Math.hypot(tx - polyDraftPts[0][0], ty - polyDraftPts[0][1]) < 0.35) {
+        commitPolygonRoomShape(polyRoomTargetId || rooms[0]?.id || '', polyDraftPts, 'custom');
+        return;
+      }
+      setPolyDraftPts((prev) => [...prev, [round2(tx), round2(ty)]]);
       return;
     }
 
@@ -847,6 +1021,33 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
           return { ...st, rotationDeg: (snappedDeg + 360) % 360 };
         }),
       }));
+    } else if (dragState.kind === 'cutoutMove') {
+      silentUpdateCAD((prev) => ({
+        ...prev,
+        cutouts: (prev.cutouts || []).map((cut) =>
+          cut.id === dragState.id
+            ? { ...cut, xM: snap(raw.xM - dragState.dx), yM: snap(raw.yM - dragState.dy) }
+            : cut
+        ),
+      }));
+    } else if (dragState.kind === 'cutoutResize') {
+      const { orig, handle } = dragState;
+      let x1 = orig.xM;
+      let y1 = orig.yM;
+      let x2 = round2(orig.xM + orig.wM);
+      let y2 = round2(orig.yM + orig.hM);
+      if (handle.includes('w')) x1 = Math.min(x2 - 0.6, snap(raw.xM));
+      if (handle.includes('e')) x2 = Math.max(x1 + 0.6, snap(raw.xM));
+      if (handle.includes('n')) y1 = Math.min(y2 - 0.6, snap(raw.yM));
+      if (handle.includes('s')) y2 = Math.max(y1 + 0.6, snap(raw.yM));
+      silentUpdateCAD((prev) => ({
+        ...prev,
+        cutouts: (prev.cutouts || []).map((cut) =>
+          cut.id === dragState.id
+            ? { ...cut, xM: round2(x1), yM: round2(y1), wM: round2(x2 - x1), hM: round2(y2 - y1), polygon: undefined }
+            : cut
+        ),
+      }));
     }
   };
 
@@ -885,6 +1086,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
       if (selection.kind === 'opening') return { ...prev, openings: prev.openings.filter((o) => o.id !== selection.id) };
       if (selection.kind === 'room') return { ...prev, rooms: prev.rooms.filter((r) => r.id !== selection.id) };
       if (selection.kind === 'stair') return { ...prev, staircases: (prev.staircases || []).filter((s) => s.id !== selection.id) };
+      if (selection.kind === 'cutout') return { ...prev, cutouts: (prev.cutouts || []).filter((c) => c.id !== selection.id) };
       return prev;
     });
     setSelection(null);
@@ -897,6 +1099,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
   const selWall = selection?.kind === 'wall' ? cad.walls.find((w) => w.id === selection.id) : null;
   const selOp = selection?.kind === 'opening' ? cad.openings.find((o) => o.id === selection.id) : null;
   const selRoom = selection?.kind === 'room' ? cad.rooms.find((r) => r.id === selection.id) : null;
+  const selCutout = selection?.kind === 'cutout' ? (cad.cutouts || []).find((c) => c.id === selection.id) : null;
 
   // Front entry arrow coordinates
   const entrySide = site.frontFacing;
@@ -956,6 +1159,13 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   <Wand2 className="h-3.5 w-3.5 text-amber-600" /> Auto-Fit Grid
                 </button>
                 <button
+                  onClick={handleBuildWallsFromShapes}
+                  className="flex items-center gap-1 rounded-lg border border-sky-400 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-900 hover:bg-sky-100"
+                  title="Build exact walls directly from L/Circle/Triangle/Inclined/Custom shapes without snapping to rectangles"
+                >
+                  <Shapes className="h-3.5 w-3.5 text-sky-700" /> Build from Shapes
+                </button>
+                <button
                   onClick={handleBuildWallsFromGrid}
                   className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700"
                 >
@@ -998,12 +1208,14 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
               { id: 'gridX', icon: Grid3X3, label: '+ Grid X' },
               { id: 'gridY', icon: Grid3X3, label: '+ Grid Y' },
               { id: 'cell', icon: Layers, label: 'Assign Bay' },
+              { id: 'polyRoom', icon: PenTool, label: 'Shape Room' },
               { id: 'segment', icon: Minus, label: 'Toggle Wall' },
               { id: 'wall', icon: Box, label: 'Draw Wall' },
               { id: 'split', icon: Scissors, label: 'Split Wall' },
               { id: 'column', icon: Square, label: 'Column' },
               { id: 'opening', icon: DoorOpen, label: 'Door/Win' },
               { id: 'staircase', icon: Footprints, label: 'Staircase' },
+              { id: 'cutout', icon: Fence, label: 'Cutout/Rail' },
               { id: 'pan', icon: Hand, label: 'Pan' },
             ] as const).map((t) => {
               const Icon = t.icon;
@@ -1153,6 +1365,44 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                   <option key={`${op.tag}-${idx}`} value={idx}>{op.label}</option>
                 ))}
               </select>
+            )}
+            {tool === 'polyRoom' && (
+              <div className="flex flex-wrap items-center gap-1">
+                <select
+                  value={polyRoomTargetId || rooms[0]?.id || ''}
+                  onChange={(e) => setPolyRoomTargetId(e.target.value)}
+                  className="rounded border border-sky-400 bg-sky-50 px-1.5 py-0.5 font-bold text-sky-950"
+                >
+                  {rooms.map((r) => (
+                    <option key={r.id} value={r.id}>{r.number}. {r.name}</option>
+                  ))}
+                </select>
+                {(['circle', 'semicircle', 'triangle', 'trapezoid', 'l_ne', 'octagon'] as RoomShapeKind[]).map((sk) => (
+                  <button
+                    key={sk}
+                    onClick={() => handleInsertPresetShapeRoom(sk)}
+                    className="rounded border border-sky-300 bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-900 hover:bg-sky-100"
+                  >
+                    +{sk === 'semicircle' ? 'Arch' : sk === 'trapezoid' ? 'Inclined' : sk.toUpperCase()}
+                  </button>
+                ))}
+                {polyDraftPts.length >= 3 && (
+                  <button
+                    onClick={() => commitPolygonRoomShape(polyRoomTargetId || rooms[0]?.id || '', polyDraftPts, 'custom')}
+                    className="rounded bg-emerald-600 px-2 py-0.5 font-bold text-white"
+                  >
+                    Close & Fill ({polyDraftPts.length})
+                  </button>
+                )}
+              </div>
+            )}
+            {tool === 'cutout' && (
+              <button
+                onClick={handleAddFloorCutout}
+                className="flex items-center gap-1 rounded bg-rose-600 px-2.5 py-0.5 font-bold text-white hover:bg-rose-700"
+              >
+                <Fence className="h-3 w-3" /> + Cut Floor & Add Handrail
+              </button>
             )}
           </div>
         </div>
@@ -1337,7 +1587,7 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                         fontFamily="monospace"
                         className="pointer-events-none"
                       >
-                        {r.polygon && r.polygon.length > 4 ? `${getShapeAreaSqM(r).toFixed(2)} m²` : `${fmtDim(r.wM, unit)} × ${fmtDim(r.hM, unit)}`} • {exactSf} sf
+                        {isExcludedVoidRoom(r, project.activeFloor) ? 'VOID (OPEN TO BELOW · 0 FF sf)' : `${r.polygon && r.polygon.length > 4 ? `${getShapeAreaSqM(r).toFixed(2)} m²` : `${fmtDim(r.wM, unit)} × ${fmtDim(r.hM, unit)}`} • ${exactSf} sf`}
                       </text>
                     </>
                   )}
@@ -1735,6 +1985,63 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
               />
             ))}
 
+            {/* 7C. TOP-FLOOR SLAB CUTOUTS & PROTECTIVE HANDRAILS */}
+            {(cad.cutouts || []).map((cut) => (
+              <FloorCutoutSVG
+                key={cut.id}
+                cutout={cut}
+                pxPerM={pxPerM}
+                interactive={tool === 'select' || tool === 'cutout'}
+                selected={selection?.kind === 'cutout' && selection.id === cut.id}
+                onSelectMove={(e) => {
+                  const p = clientToMeters(e);
+                  setSelection({ kind: 'cutout', id: cut.id });
+                  setDragState({ kind: 'cutoutMove', id: cut.id, dx: p.xM - cut.xM, dy: p.yM - cut.yM });
+                }}
+                onToggleEdge={(edgeIdx) => {
+                  commitCAD((prev) => ({
+                    ...prev,
+                    cutouts: (prev.cutouts || []).map((c) => {
+                      if (c.id !== cut.id) return c;
+                      const nextEdges = [...c.railingEdges];
+                      nextEdges[edgeIdx] = !nextEdges[edgeIdx];
+                      return { ...c, railingEdges: nextEdges };
+                    }),
+                  }));
+                }}
+                onResizeHandle={(handle) => {
+                  setSelection({ kind: 'cutout', id: cut.id });
+                  setDragState({ kind: 'cutoutResize', id: cut.id, handle, orig: { ...cut } });
+                }}
+              />
+            ))}
+
+            {/* 7D. LIVE FREE-DRAW CUSTOM SHAPE ROOM PREVIEW (Circle / Triangle / Inclined / Any Polygon!) */}
+            {tool === 'polyRoom' && polyDraftPts.length > 0 && (
+              <g className="pointer-events-none">
+                <polyline
+                  points={[...polyDraftPts, [snap(cursorM.xM), snap(cursorM.yM)]]
+                    .map(([x, y]) => `${(x * pxPerM).toFixed(1)},${(y * pxPerM).toFixed(1)}`)
+                    .join(' ')}
+                  fill="rgba(14,165,233,0.16)"
+                  stroke="#0284c7"
+                  strokeWidth="2.2"
+                  strokeDasharray="5 3"
+                />
+                {polyDraftPts.map(([px, py], idx) => (
+                  <circle
+                    key={idx}
+                    cx={px * pxPerM}
+                    cy={py * pxPerM}
+                    r={idx === 0 ? 7 : 4.5}
+                    fill={idx === 0 ? '#10b981' : '#0284c7'}
+                    stroke="#ffffff"
+                    strokeWidth="1.6"
+                  />
+                ))}
+              </g>
+            )}
+
             {/* 8. RCC STRUCTURAL COLUMNS */}
             {cad.columns.map((c) => {
               const isSel = selection?.kind === 'column' && selection.id === c.id;
@@ -1904,6 +2211,18 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
               </div>
             </div>
           </div>
+
+          {cad.walls.length > 0 && rooms.some((rm) => !cad.rooms.some((cr) => cr.id === rm.id)) && (
+            <div className="space-y-1.5 rounded-xl border border-sky-300 bg-sky-50 p-2.5 text-[11px] text-sky-950">
+              <div className="font-bold">New room(s) added in Bubbles/Massing!</div>
+              <button
+                onClick={handleBuildWallsFromShapes}
+                className="w-full rounded-lg bg-sky-700 py-1 font-bold text-white hover:bg-sky-800"
+              >
+                Sync & Rebuild Walls from Latest Rooms
+              </button>
+            </div>
+          )}
 
           {separationStats.collisionCells > 0 ? (
             <div className="flex items-start gap-1.5 rounded-xl border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
@@ -2195,6 +2514,138 @@ export const GridWallLabStep: React.FC<GridWallLabStepProps> = ({
                 <option value="rect">Rectangular RCC</option>
                 <option value="round">Circular RCC</option>
               </select>
+            </div>
+          )}
+
+          {selCutout && (
+            <div className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between font-bold text-rose-900">
+                <span>Floor Slab Cutout & Rail</span>
+                <span className="font-mono text-rose-700">-{getShapeAreaSqFt(selCutout)} sf</span>
+              </div>
+              <input
+                type="text"
+                value={selCutout.label}
+                onChange={(e) =>
+                  commitCAD((p) => ({
+                    ...p,
+                    cutouts: (p.cutouts || []).map((c) => (c.id === selCutout.id ? { ...c, label: e.target.value } : c)),
+                  }))
+                }
+                className="w-full rounded border border-slate-300 px-2 py-1 text-xs font-bold"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[10px] text-slate-500">Cut Width (m)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.6"
+                    value={selCutout.wM}
+                    onChange={(e) =>
+                      commitCAD((p) => ({
+                        ...p,
+                        cutouts: (p.cutouts || []).map((c) => (c.id === selCutout.id ? { ...c, wM: Math.max(0.6, round2(Number(e.target.value) || 1)), polygon: undefined } : c)),
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-slate-500">Cut Depth (m)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.6"
+                    value={selCutout.hM}
+                    onChange={(e) =>
+                      commitCAD((p) => ({
+                        ...p,
+                        cutouts: (p.cutouts || []).map((c) => (c.id === selCutout.id ? { ...c, hM: Math.max(0.6, round2(Number(e.target.value) || 1)), polygon: undefined } : c)),
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase text-slate-500">Protective Handrail Edges</div>
+                <div className="grid grid-cols-4 gap-1 font-mono text-[10px]">
+                  {['Top', 'Right', 'Bot', 'Left'].map((side, idx) => (
+                    <button
+                      key={side}
+                      onClick={() =>
+                        commitCAD((p) => ({
+                          ...p,
+                          cutouts: (p.cutouts || []).map((c) => {
+                            if (c.id !== selCutout.id) return c;
+                            const next = [...c.railingEdges];
+                            next[idx] = !next[idx];
+                            return { ...c, railingEdges: next };
+                          }),
+                        }))
+                      }
+                      className={`rounded border py-1 font-bold ${
+                        selCutout.railingEdges[idx]
+                          ? 'border-slate-900 bg-slate-900 text-teal-300'
+                          : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                      }`}
+                    >
+                      {side}: {selCutout.railingEdges[idx] ? 'RAIL' : 'OPEN'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[10px] text-slate-500">Handrail Style</label>
+                  <select
+                    value={selCutout.railingStyle}
+                    onChange={(e) =>
+                      commitCAD((p) => ({
+                        ...p,
+                        cutouts: (p.cutouts || []).map((c) => (c.id === selCutout.id ? { ...c, railingStyle: e.target.value as HandrailStyle } : c)),
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 px-1.5 py-1 text-xs"
+                  >
+                    <option value="glass_wood">Glass + Wood</option>
+                    <option value="steel">SS Steel Rail</option>
+                    <option value="parapet">Masonry Parapet</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[10px] text-slate-500">Height (m)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.75"
+                    max="1.4"
+                    value={selCutout.railingHeightM}
+                    onChange={(e) =>
+                      commitCAD((p) => ({
+                        ...p,
+                        cutouts: (p.cutouts || []).map((c) => (c.id === selCutout.id ? { ...c, railingHeightM: round2(Number(e.target.value) || 1.05) } : c)),
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={selCutout.excludeFromArea !== false}
+                  onChange={(e) =>
+                    commitCAD((p) => ({
+                      ...p,
+                      cutouts: (p.cutouts || []).map((c) => (c.id === selCutout.id ? { ...c, excludeFromArea: e.target.checked } : c)),
+                    }))
+                  }
+                  className="accent-rose-600"
+                />
+                Deduct cutout area from floor total
+              </label>
             </div>
           )}
 

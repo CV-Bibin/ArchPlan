@@ -93,6 +93,8 @@ export interface RoomNode {
   y: number;
   vx?: number;
   vy?: number;
+  isStairVoid?: boolean;
+  excludeFromArea?: boolean;
 }
 
 export interface SketchStroke {
@@ -117,6 +119,11 @@ export type RoomShapeKind =
   | 'u_shape'
   | 't_shape'
   | 'chamfer'
+  | 'circle'
+  | 'semicircle'
+  | 'triangle'
+  | 'trapezoid'
+  | 'octagon'
   | 'custom';
 
 export interface MassingBlock {
@@ -129,6 +136,8 @@ export interface MassingBlock {
   shapeKind?: RoomShapeKind;
   lockArea?: boolean;
   locked?: boolean;
+  isStairVoid?: boolean;
+  excludeFromArea?: boolean;
 }
 
 export interface LayoutSnapshot {
@@ -214,6 +223,8 @@ export interface PlanRoomZone {
   polygon?: [number, number][]; // exact polygon vertices for L-shape / custom room shapes
   shapeKind?: RoomShapeKind;
   exactAreaSqM?: number; // exact non-bounding-box area (e.g. merged L-shaped grid bays)
+  isStairVoid?: boolean; // true on upper floor for carried GF stairwell opening (not double-counted)
+  excludeFromArea?: boolean; // true for open-to-below voids / cutouts excluded from floor slab area
   floorFinish: FloorFinish;
   floorColor?: string; // Custom per-room floor tint/color override
   floorRotate?: 0 | 90; // Plank/tile grain orientation (0° horizontal, 90° vertical)
@@ -361,6 +372,24 @@ export interface StaircaseItem {
   locked?: boolean;
 }
 
+export type HandrailStyle = 'glass_wood' | 'steel' | 'parapet';
+
+export interface FloorCutout {
+  id: string;
+  label: string;
+  xM: number;
+  yM: number;
+  wM: number;
+  hM: number;
+  polygon?: [number, number][]; // optional custom polygon cutout (defaults to rectangle xM,yM,wM,hM)
+  /** Per-edge guardrail toggle (rect order: [Top/N, Right/E, Bottom/S, Left/W]; polygon order: edge i -> i+1) */
+  railingEdges: boolean[];
+  railingStyle: HandrailStyle;
+  railingHeightM: number;
+  excludeFromArea: boolean;
+  linkedStairId?: string;
+}
+
 export interface CADFloorPlan {
   gridsX: GridLine[];
   gridsY: GridLine[];
@@ -373,6 +402,7 @@ export interface CADFloorPlan {
   cellAssignments: Record<string, string | null>;
   furniture: FurnitureItem[];
   staircases: StaircaseItem[];
+  cutouts?: FloorCutout[];
   labelOffsets: Record<string, { dxM: number; dyM: number }>;
   legendPos?: { xM: number; yM: number };
 }

@@ -353,8 +353,11 @@ export function computeStaircaseGeometry(stair: StaircaseItem): StaircaseGeometr
       ? 'acceptable'
       : 'warn';
 
+  const isDownView = stair.mode === 'down';
+  // On Ground Floor (UP), cut at ~1.5m height so upper flights above cut plane are dashed.
+  // On First / Upper Floor (DOWN — automatic reverse view from top landing), ALL descending treads are below eye level and fully visible!
   const cutStepNum =
-    stair.showCutLine && stair.type !== 'plinth_steps'
+    !isDownView && stair.showCutLine && stair.type !== 'plinth_steps'
       ? Math.max(3, Math.min(totalTreads - 2, Math.round(1500 / actualRiserMm)))
       : 999;
 
@@ -1182,9 +1185,10 @@ export function computeStaircaseGeometry(stair: StaircaseItem): StaircaseGeometr
   });
   const cWalk = walkLine.map(xform);
   const cRails = handrails.map((line) => line.map(xform));
-  const cCut: [number, number, number, number] | null = cutLine
-    ? [...xform([cutLine[0], cutLine[1]]), ...xform([cutLine[2], cutLine[3]])]
-    : null;
+  const cCut: [number, number, number, number] | null =
+    !isDownView && cutLine
+      ? [...xform([cutLine[0], cutLine[1]]), ...xform([cutLine[2], cutLine[3]])]
+      : null;
 
   return {
     totalRisers,
@@ -1206,8 +1210,21 @@ export function computeStaircaseGeometry(stair: StaircaseItem): StaircaseGeometr
     footprintH: r2(footprintH),
     footprintSqFt: Math.round(footprintW * footprintH * 10.7639),
     cutStepNum,
-    treads: cTreads,
-    landings: cLandings,
+    treads: isDownView
+      ? cTreads.map((tr) => ({
+          ...tr,
+          num: Math.max(1, totalTreads - tr.num + 1),
+          aboveCut: false,
+        }))
+      : cTreads,
+    landings: isDownView
+      ? cLandings.map((ld) => ({
+          ...ld,
+          label: ld.levelM
+            ? `-${Math.max(0.1, r2(H - ld.levelM)).toFixed(2)}m`
+            : ld.label,
+        }))
+      : cLandings,
     walkLine: cWalk,
     handrails: cRails,
     cutLine: cCut,

@@ -39,9 +39,10 @@ export const StaircaseSVG: React.FC<StaircaseSVGProps> = ({
   const hw = (geom.footprintW * pxPerM) / 2;
   const hh = (geom.footprintH * pxPerM) / 2;
 
-  const treadBelowFill = isPresentation ? '#e7dbc6' : fill;
+  const isDown = stair.mode === 'down';
+  const treadBelowFill = isPresentation ? (isDown ? '#dfd4c1' : '#e7dbc6') : fill;
   const treadAboveFill = isPresentation ? '#f7f4ee' : 'none';
-  const landingFill = isPresentation ? '#efe6d6' : fill;
+  const landingFill = isPresentation ? (isDown ? '#e7dfd0' : '#efe6d6') : fill;
   const railColor = isPresentation ? '#3f3f46' : stroke;
 
   const polyStr = (pts: [number, number][]) =>
@@ -134,13 +135,32 @@ export const StaircaseSVG: React.FC<StaircaseSVGProps> = ({
         </g>
       ))}
 
-      {/* Treads (below cut-line = solid, above cut-line = crisp dashed CAD projection!) */}
-      {geom.treads.map((tr, idx) => (
+      {/* Upper-Floor Reversed Stairwell Void Rim (automatic top-floor descending look-down view) */}
+      {isDown && (
+        <rect
+          x={-hw - 1}
+          y={-hh - 1}
+          width={hw * 2 + 2}
+          height={hh * 2 + 2}
+          rx={stair.type === 'spiral' ? hw : 1.5}
+          fill="none"
+          stroke={accent}
+          strokeWidth="1.2"
+          strokeDasharray="5 3"
+          opacity="0.72"
+          pointerEvents="none"
+        />
+      )}
+
+      {/* Treads (GF UP: below cut-line solid, above dashed | FF DN: all treads solid with depth fade descending to GF!) */}
+      {geom.treads.map((tr, idx) => {
+        const depthFade = isDown && isPresentation ? Math.max(0.58, 0.98 - (tr.num / Math.max(1, geom.totalTreads)) * 0.36) : 0.96;
+        return (
         <g key={`tr-${idx}`}>
           <polygon
             points={polyStr(tr.pts)}
             fill={tr.aboveCut ? treadAboveFill : treadBelowFill}
-            fillOpacity={tr.aboveCut ? (isPresentation ? 0.65 : 0.2) : 0.96}
+            fillOpacity={tr.aboveCut ? (isPresentation ? 0.65 : 0.2) : depthFade}
             stroke={stroke}
             strokeWidth={tr.aboveCut ? 0.7 : 0.95}
             strokeDasharray={tr.aboveCut ? '3 2' : undefined}
@@ -162,7 +182,8 @@ export const StaircaseSVG: React.FC<StaircaseSVGProps> = ({
             </g>
           )}
         </g>
-      ))}
+        );
+      })}
 
       {/* Central Structural Pole for Spiral Staircase */}
       {geom.spiralCenter && (
@@ -208,9 +229,9 @@ export const StaircaseSVG: React.FC<StaircaseSVGProps> = ({
                 <polyline points="-6,-3.5 0,0 -6,3.5" fill="none" stroke={accent} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
               </g>
               <g transform={`translate(${(arrowInfo.start[0]).toFixed(1)}, ${(arrowInfo.start[1] - 9).toFixed(1)}) rotate(${-rot})`}>
-                <rect x="-10" y="-5" width="20" height="10" rx="2" fill="rgba(255,255,255,0.9)" />
-                <text textAnchor="middle" dominantBaseline="central" fill={accent} fontSize="7.2" fontFamily="monospace" fontWeight="800">
-                  {stair.mode === 'up' ? 'UP' : 'DN'}
+                <rect x="-14" y="-5.5" width="28" height="11" rx="2.5" fill={isDown ? '#0f172a' : 'rgba(255,255,255,0.92)'} stroke={accent} strokeWidth="0.7" />
+                <text textAnchor="middle" dominantBaseline="central" fill={isDown ? '#2dd4bf' : accent} fontSize="7.2" fontFamily="monospace" fontWeight="800">
+                  {stair.mode === 'up' ? 'UP' : 'DN ↓'}
                 </text>
               </g>
             </>

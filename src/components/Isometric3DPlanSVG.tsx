@@ -7,7 +7,7 @@ import {
   WallSegment,
 } from '../types/architecture';
 import { computeStaircaseGeometry } from '../utils/staircaseEngine';
-import { fmtDim, getShapePolygon, wallLength } from '../utils/cadCompiler';
+import { fmtDim, getShapePolygon, isExcludedVoidRoom, wallLength } from '../utils/cadCompiler';
 
 interface Isometric3DPlanSVGProps {
   svgRef: React.Ref<SVGSVGElement>;
@@ -352,6 +352,56 @@ export const Isometric3DPlanSVG: React.FC<Isometric3DPlanSVGProps> = ({
       });
     }
 
+    // 3B. 3D Extruded Top-Floor Protective Handrails / Guardrails around Slab Cutouts!
+    (cad.cutouts || []).forEach((cut) => {
+      const pts = getShapePolygon(cut);
+      const rH = Math.min(wallCutHeightM - 0.1, cut.railingHeightM || 1.05);
+      for (let i = 0; i < pts.length; i++) {
+        if (!cut.railingEdges[i]) continue;
+        const [x1, y1] = pts[i];
+        const [x2, y2] = pts[(i + 1) % pts.length];
+        const segLen = Math.hypot(x2 - x1, y2 - y1);
+        if (segLen < 0.08) continue;
+
+        if (cut.railingStyle === 'parapet') {
+          const c4 = wallCorners(x1, y1, x2, y2, 0.12);
+          items.push(makeBox(`cut3d-${cut.id}-p${i}`, c4, 0, rH, '#e2e8f0', '#cbd5e1', '#94a3b8', '#475569', 0.55));
+        } else {
+          // Glass/Steel translucent infill + solid top cap rail!
+          const cPanel = wallCorners(x1, y1, x2, y2, 0.04);
+          const panelCol = cut.railingStyle === 'glass_wood' ? '#bae6fd' : '#cbd5e1';
+          items.push(
+            makeBox(
+              `cut3d-${cut.id}-g${i}`,
+              cPanel,
+              0.08,
+              Math.max(0.25, rH - 0.08),
+              panelCol,
+              darkenHex(panelCol, 0.9),
+              darkenHex(panelCol, 0.8),
+              '#0369a1',
+              0.45
+            )
+          );
+          const cTop = wallCorners(x1, y1, x2, y2, 0.07);
+          const topCol = cut.railingStyle === 'glass_wood' ? '#a1622d' : '#475569';
+          items.push(
+            makeBox(
+              `cut3d-${cut.id}-r${i}`,
+              cTop,
+              Math.max(0.25, rH - 0.08),
+              rH,
+              topCol,
+              darkenHex(topCol, 0.85),
+              darkenHex(topCol, 0.72),
+              '#1e293b',
+              0.5
+            )
+          );
+        }
+      }
+    });
+
     // 4. 3D Trees & Landscape Canopies around the Blueprint Base!
     if (showTrees) {
       cad.trees.forEach((tr) => {
@@ -376,7 +426,7 @@ export const Isometric3DPlanSVG: React.FC<Isometric3DPlanSVGProps> = ({
     }
 
     return items.sort((a, b) => a.depth - b.depth);
-  }, [cad.walls, cad.openings, cad.furniture, cad.staircases, cad.trees, showFurniture, showStaircases, showTrees, wallCutHeightM, viewCorner]);
+  }, [cad.walls, cad.openings, cad.furniture, cad.staircases, cad.cutouts, cad.trees, showFurniture, showStaircases, showTrees, wallCutHeightM, viewCorner]);
 
   // Compute Blueprint Base Sheet corners (padded around house)
   const pad = 2.8;
@@ -466,6 +516,7 @@ export const Isometric3DPlanSVG: React.FC<Isometric3DPlanSVGProps> = ({
 
       {/* Per-Room Custom Textured 3D Floor Slabs (honors L-Shapes, Custom Polygons & Color Overrides!) */}
       {rooms.map((r) => {
+        if (isExcludedVoidRoom(r, activeFloor)) return null;
         const cfg = FLOOR_3D_BASE[r.floorFinish] || FLOOR_3D_BASE.vitrified;
         const fillCol = r.floorColor || cfg.fill;
         const lineCol = r.floorColor ? darkenHex(r.floorColor, 0.82) : cfg.line;
@@ -515,6 +566,23 @@ export const Isometric3DPlanSVG: React.FC<Isometric3DPlanSVGProps> = ({
             <polygon points={ptsStr(corners)} fill={fillCol} stroke="#cbd5e1" strokeWidth="0.5" />
             <g clipPath={`url(#${clipId})`}>{lines}</g>
           </g>
+        );
+      })}
+
+      {/* Top-Floor Slab Cutout Openings (Open to Below!) */}
+      {(cad.cutouts || []).map((cut) => {
+        const polyPts = getShapePolygon(cut);
+        const topC = polyPts.map(([px, py]) => proj(px, py, 0.015));
+        return (
+          <polygon
+            key={`cut3-hole-${cut.id}`}
+            points={ptsStr(topC)}
+            fill="#cbd5e1"
+            fillOpacity="0.55"
+            stroke="#475569"
+            strokeWidth="1.1"
+            strokeDasharray="4 3"
+          />
         );
       })}
 

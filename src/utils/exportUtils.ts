@@ -1,6 +1,6 @@
 import { ProjectState, WallSegment } from '../types/architecture';
 import { staircaseToDXFSegments } from './staircaseEngine';
-import { getShapeAreaSqFt, polygonCentroid } from './cadCompiler';
+import { getShapeAreaSqFt, getShapePolygon, isExcludedVoidRoom, polygonCentroid } from './cadCompiler';
 
 function dxfLine(layer: string, x1: number, y1: number, x2: number, y2: number, color = 7): string {
   return [
@@ -136,10 +136,33 @@ export function exportProjectToDXF(project: ProjectState) {
     entities.push(dxfRotatedRect('FURNITURE', item.xM, item.yM, item.wM, item.dM, item.rotationDeg || 0, 8));
   });
 
+  // Export Top-Floor Slab Cutouts & Protective Handrails on dedicated DXF layers!
+  (cad.cutouts || []).forEach((cut) => {
+    const pts = getShapePolygon(cut);
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      entities.push(dxfLine('FLOOR_CUTOUT', a[0], a[1], b[0], b[1], 1));
+      if (cut.railingEdges[i]) {
+        // Double-line handrail symbol on HANDRAIL layer
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const len = Math.hypot(dx, dy) || 1;
+        const nx = (-dy / len) * 0.04;
+        const ny = (dx / len) * 0.04;
+        entities.push(dxfLine('HANDRAIL', a[0] + nx, a[1] + ny, b[0] + nx, b[1] + ny, 30));
+        entities.push(dxfLine('HANDRAIL', a[0] - nx, a[1] - ny, b[0] - nx, b[1] - ny, 30));
+      }
+    }
+    const [cx, cy] = polygonCentroid(cut);
+    entities.push(dxfText('FLOOR_CUTOUT', cx - 0.55, cy, 0.18, `${cut.label || 'CUTOUT'} (OPEN)`, 1));
+  });
+
   cad.rooms.forEach((r) => {
     const [cx, cy] = polygonCentroid(r);
+    const isVoid = isExcludedVoidRoom(r, project.activeFloor);
     entities.push(dxfText('ROOM_TEXT', cx - 0.6, cy, 0.24, r.name.toUpperCase(), 7));
-    entities.push(dxfText('ROOM_TEXT', cx - 0.55, cy + 0.35, 0.16, `${getShapeAreaSqFt(r)} SQ.FT`, 8));
+    entities.push(dxfText('ROOM_TEXT', cx - 0.55, cy + 0.35, 0.16, isVoid ? 'VOID (OPEN TO BELOW)' : `${getShapeAreaSqFt(r)} SQ.FT`, 8));
   });
 
   const dxf = [
@@ -150,7 +173,7 @@ export function exportProjectToDXF(project: ProjectState) {
     '0', 'ENDSEC',
     '0', 'SECTION',
     '2', 'TABLES',
-    '0', 'TABLE', '2', 'LAYER', '70', '10',
+    '0', 'TABLE', '2', 'LAYER', '70', '12',
     '0', 'LAYER', '2', 'PLOT_BOUNDARY', '70', '0', '62', '3', '6', 'CONTINUOUS',
     '0', 'LAYER', '2', 'GRID', '70', '0', '62', '1', '6', 'CONTINUOUS',
     '0', 'LAYER', '2', 'COLUMNS', '70', '0', '62', '2', '6', 'CONTINUOUS',
@@ -160,6 +183,8 @@ export function exportProjectToDXF(project: ProjectState) {
     '0', 'LAYER', '2', 'WINDOWS', '70', '0', '62', '4', '6', 'CONTINUOUS',
     '0', 'LAYER', '2', 'FURNITURE', '70', '0', '62', '8', '6', 'CONTINUOUS',
     '0', 'LAYER', '2', 'STAIRCASE', '70', '0', '62', '6', '6', 'CONTINUOUS',
+    '0', 'LAYER', '2', 'FLOOR_CUTOUT', '70', '0', '62', '1', '6', 'CONTINUOUS',
+    '0', 'LAYER', '2', 'HANDRAIL', '70', '0', '62', '30', '6', 'CONTINUOUS',
     '0', 'LAYER', '2', 'ROOM_TEXT', '70', '0', '62', '7', '6', 'CONTINUOUS',
     '0', 'ENDTAB',
     '0', 'ENDSEC',

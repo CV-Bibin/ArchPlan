@@ -33,12 +33,15 @@ import {
   Footprints,
   Palette,
   Box,
+  Fence,
 } from 'lucide-react';
 import {
+  FloorCutout,
   FloorFinish,
   FurnitureCategory,
   FurnitureItem,
   FurnitureKind,
+  HandrailStyle,
   LandscapeKind,
   LandscapeTree,
   PlanRoomZone,
@@ -54,8 +57,10 @@ import {
   fmtDim,
   getCADMetrics,
   getShapeAreaSqFt,
+  getEffectiveFloorAreaSqM,
   getShapeAreaSqM,
   getShapePolygon,
+  isExcludedVoidRoom,
   polygonCentroid,
   SQFT_PER_SQM,
   wallLength,
@@ -86,6 +91,7 @@ import { Isometric3DPlanSVG } from './Isometric3DPlanSVG';
 import { NorthCompassSVG } from './NorthCompassSVG';
 import { StaircaseSVG } from './StaircaseSVG';
 import { StaircaseStudioPanel } from './StaircaseStudioPanel';
+import { FloorCutoutSVG } from './FloorCutoutSVG';
 import { createStaircaseFromCatalog, fitStaircaseToRoom } from '../utils/staircaseEngine';
 
 interface FinalPlanStepProps {
@@ -102,7 +108,7 @@ interface FinalPlanStepProps {
   onSwitchFloor?: (floor: 'ground' | 'first') => void;
 }
 
-type PlanEditMode = 'view' | 'furniture' | 'staircase' | 'floors' | 'labels' | 'site';
+type PlanEditMode = 'view' | 'furniture' | 'staircase' | 'cutout' | 'floors' | 'labels' | 'site';
 
 const FLOOR_SWATCHES: { label: string; hex: string }[] = [
   { label: 'Honey Oak', hex: '#e5ca9f' },
@@ -236,7 +242,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const [theme, setTheme] = useState<RenderTheme>('presentation');
   const [unit, setUnit] = useState<'m' | 'ft'>('m');
   const [mode, setMode] = useState<PlanEditMode>('furniture');
-  const [panelTab, setPanelTab] = useState<'library' | 'staircase' | 'floors' | 'landscape' | 'inspector'>('library');
+  const [panelTab, setPanelTab] = useState<'library' | 'staircase' | 'cutout' | 'floors' | 'landscape' | 'inspector'>('library');
   const [landscapeGroup, setLandscapeGroup] = useState<'All' | 'Trees & Palms' | 'Plants & Hedges' | 'Water & Outdoor'>('All');
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [isoCorner, setIsoCorner] = useState<0 | 1 | 2 | 3>(0);
@@ -249,6 +255,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
 
   const [showFurniture, setShowFurniture] = useState(true);
   const [showStaircases, setShowStaircases] = useState(true);
+  const [showCutouts, setShowCutouts] = useState(true);
   const [showTextures, setShowTextures] = useState(true);
   const [showOverhang, setShowOverhang] = useState(true);
   const [showTrees, setShowTrees] = useState(true);
@@ -264,6 +271,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
 
   const [selectedFurnId, setSelectedFurnId] = useState<string | null>(null);
   const [selectedStairId, setSelectedStairId] = useState<string | null>(null);
+  const [selectedCutoutId, setSelectedCutoutId] = useState<string | null>(null);
   const [selectedTreeId, setSelectedTreeId] = useState<string | null>(null);
 
 
@@ -274,6 +282,8 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     | { kind: 'furnResize'; id: string }
     | { kind: 'stairMove'; id: string; dx: number; dy: number }
     | { kind: 'stairRotate'; id: string }
+    | { kind: 'cutoutMove'; id: string; dx: number; dy: number }
+    | { kind: 'cutoutResize'; id: string; handle: 'nw' | 'ne' | 'se' | 'sw'; orig: FloorCutout }
     | { kind: 'tree'; id: string }
     | { kind: 'corner'; key: keyof PlotCorners }
     | { kind: 'label'; roomId: string; startX: number; startY: number; origDx: number; origDy: number }
@@ -289,6 +299,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const isIso3D = theme === 'isometric_3d';
   const furniture = cad.furniture || [];
   const staircases = cad.staircases || [];
+  const cutouts = cad.cutouts || [];
   const labelOffsets = cad.labelOffsets || {};
 
   const resolvedRooms = useMemo(
@@ -297,10 +308,15 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   );
   const metrics = useMemo(() => getCADMetrics({ ...cad, rooms: resolvedRooms }), [cad, resolvedRooms]);
 
-  // Exact Developed Plan Area Metrics (strictly from drafted rooms & walls)
+  // Exact Developed Plan Area Metrics (excludes FF stair voids & deducts manual slab cutouts!)
   const developedPlan = useMemo(() => {
-    const carpetSqM = resolvedRooms.reduce((s, r) => s + getShapeAreaSqM(r), 0);
+    const eff = getEffectiveFloorAreaSqM(resolvedRooms, cutouts, project.activeFloor);
+    const carpetSqM = eff.netSlabSqM;
     const carpetSqFt = Math.round(carpetSqM * SQFT_PER_SQM);
+    const excludedVoidSqFt = Math.round(eff.excludedVoidSqM * SQFT_PER_SQM);
+    const cutoutDeductSqM = eff.cutoutDeductionSqM;
+    const cutoutDeductSqFt = Math.round(cutoutDeductSqM * SQFT_PER_SQM);
+
     const rawWallFootprintSqM = cad.walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92;
     const wallAreaSqFt =
       cad.walls.length > 0 ? Math.round(rawWallFootprintSqM * SQFT_PER_SQM) : Math.round(carpetSqFt * 0.12);
@@ -308,10 +324,12 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     const totalBuiltUpSqFt = carpetSqFt + wallAreaSqFt;
     const totalBuiltUpSqM = totalBuiltUpSqFt / SQFT_PER_SQM;
 
-    const otherFloor = project.activeFloor === 'ground' ? project.floorStore.first : project.floorStore.ground;
+    const otherKey = project.activeFloor === 'ground' ? 'first' : 'ground';
+    const otherFloor = project.floorStore[otherKey];
     let otherBuiltUpSqFt = 0;
     if (site.floorsCount === 2 && otherFloor?.cad?.rooms?.length) {
-      const oCarpet = Math.round(otherFloor.cad.rooms.reduce((s, r) => s + getShapeAreaSqM(r), 0) * SQFT_PER_SQM);
+      const oEff = getEffectiveFloorAreaSqM(otherFloor.cad.rooms, otherFloor.cad.cutouts, otherKey);
+      const oCarpet = Math.round(oEff.netSlabSqM * SQFT_PER_SQM);
       const oWall =
         otherFloor.cad.walls.length > 0
           ? Math.round(otherFloor.cad.walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92 * SQFT_PER_SQM)
@@ -322,6 +340,9 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     return {
       carpetSqM: Number(carpetSqM.toFixed(1)),
       carpetSqFt,
+      excludedVoidSqFt,
+      cutoutDeductSqM: Number(cutoutDeductSqM.toFixed(1)),
+      cutoutDeductSqFt,
       wallAreaSqM: Number(wallAreaSqM.toFixed(1)),
       wallAreaSqFt,
       totalBuiltUpSqFt,
@@ -329,7 +350,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
       otherBuiltUpSqFt,
       combinedBuiltUpSqFt: otherBuiltUpSqFt > 0 ? totalBuiltUpSqFt + otherBuiltUpSqFt : totalBuiltUpSqFt,
     };
-  }, [resolvedRooms, cad.walls, project.activeFloor, project.floorStore, site.floorsCount]);
+  }, [resolvedRooms, cutouts, cad.walls, project.activeFloor, project.floorStore, site.floorsCount]);
 
   const pxPerM = 46;
   const c = site.plotCorners;
@@ -337,6 +358,10 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const selectedFurn = useMemo(
     () => furniture.find((f) => f.id === selectedFurnId) || null,
     [furniture, selectedFurnId]
+  );
+  const selectedCutout = useMemo(
+    () => cutouts.find((ct) => ct.id === selectedCutoutId) || null,
+    [cutouts, selectedCutoutId]
   );
 
   // House outer bounding box for roof overhang & bounds check
@@ -602,6 +627,39 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
           }),
         },
       }));
+    } else if (dragOp.kind === 'cutoutMove') {
+      setProject((prev) => ({
+        ...prev,
+        cad: {
+          ...prev.cad,
+          cutouts: (prev.cad.cutouts || []).map((cut) =>
+            cut.id === dragOp.id
+              ? { ...cut, xM: snap(p.xM - dragOp.dx), yM: snap(p.yM - dragOp.dy) }
+              : cut
+          ),
+        },
+      }));
+    } else if (dragOp.kind === 'cutoutResize') {
+      const { orig, handle } = dragOp;
+      let x1 = orig.xM;
+      let y1 = orig.yM;
+      let x2 = r2(orig.xM + orig.wM);
+      let y2 = r2(orig.yM + orig.hM);
+      if (handle.includes('w')) x1 = Math.min(x2 - 0.6, snap(p.xM));
+      if (handle.includes('e')) x2 = Math.max(x1 + 0.6, snap(p.xM));
+      if (handle.includes('n')) y1 = Math.min(y2 - 0.6, snap(p.yM));
+      if (handle.includes('s')) y2 = Math.max(y1 + 0.6, snap(p.yM));
+      setProject((prev) => ({
+        ...prev,
+        cad: {
+          ...prev.cad,
+          cutouts: (prev.cad.cutouts || []).map((cut) =>
+            cut.id === dragOp.id
+              ? { ...cut, xM: r2(x1), yM: r2(y1), wM: r2(x2 - x1), hM: r2(y2 - y1), polygon: undefined }
+              : cut
+          ),
+        },
+      }));
     }
   };
 
@@ -704,6 +762,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const handleExportPNG = async () => {
     setSelectedFurnId(null);
     setSelectedStairId(null);
+    setSelectedCutoutId(null);
     setSelectedTreeId(null);
     setExportBusy(true);
     // Allow React to clear selection outline one frame before capturing
@@ -729,6 +788,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
   const handleExportSVG = async () => {
     setSelectedFurnId(null);
     setSelectedStairId(null);
+    setSelectedCutoutId(null);
     await new Promise((r) => requestAnimationFrame(r));
     exportSVGElement(svgRef.current, `${site.projectName.replace(/\s+/g, '_')}_plan.svg`, tc.sheetBg);
     onNotify?.('Exported clean vector SVG!');
@@ -911,6 +971,53 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
     commitFurniture((prev) => prev.map((f) => (f.id === selectedFurnId ? { ...f, ...patch } : f)));
   };
 
+  const addManualCutout = (aroundStair = false) => {
+    const st = staircases[0];
+    const wM = aroundStair && st ? r2(Math.max(1.8, st.flightWidthM * 2 + st.wellGapM + 0.25)) : 2.2;
+    const hM = aroundStair && st ? 2.8 : 2.4;
+    const xM = aroundStair && st ? r2(st.xM - wM / 2) : r2((houseBox.minX + houseBox.maxX) / 2 - wM / 2);
+    const yM = aroundStair && st ? r2(st.yM - hM / 2) : r2((houseBox.minY + houseBox.maxY) / 2 - hM / 2);
+    const nextCut: FloorCutout = {
+      id: `cut-${Date.now()}`,
+      label: project.activeFloor === 'first' ? 'LANDING CUT' : 'SLAB VOID',
+      xM,
+      yM,
+      wM,
+      hM,
+      railingEdges: [true, true, false, true],
+      railingStyle: 'glass_wood',
+      railingHeightM: 1.05,
+      excludeFromArea: true,
+      linkedStairId: aroundStair && st ? st.id : undefined,
+    };
+    setProject((prev) => ({ ...prev, cad: { ...prev.cad, cutouts: [...(prev.cad.cutouts || []), nextCut] } }));
+    setSelectedCutoutId(nextCut.id);
+    setMode('cutout');
+    setPanelTab('cutout');
+    setShowCutouts(true);
+    setDrawerOpen(true);
+    onNotify?.('Added top-floor slab cutout with protective handrails — drag corners to cut & click edges to toggle RAIL/OPEN!');
+  };
+
+  const patchCutout = (id: string, patch: Partial<FloorCutout>) => {
+    setProject((prev) => ({
+      ...prev,
+      cad: {
+        ...prev.cad,
+        cutouts: (prev.cad.cutouts || []).map((ct) => (ct.id === id ? { ...ct, ...patch } : ct)),
+      },
+    }));
+  };
+
+  const deleteCutout = (id: string) => {
+    setProject((prev) => ({
+      ...prev,
+      cad: { ...prev.cad, cutouts: (prev.cad.cutouts || []).filter((ct) => ct.id !== id) },
+    }));
+    if (selectedCutoutId === id) setSelectedCutoutId(null);
+    onNotify?.('Removed floor slab cutout.');
+  };
+
   return (
     <div className="mx-auto flex max-w-[1800px] flex-col gap-3 overflow-x-hidden p-3.5">
       {/* 2-Floor G+1 Continuation Banner */}
@@ -988,6 +1095,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
             { id: 'view', label: 'View', icon: Eye },
             { id: 'furniture', label: 'Furniture', icon: Armchair },
             { id: 'staircase', label: 'Stairs', icon: Footprints },
+            { id: 'cutout', label: 'Cut/Rail', icon: Fence },
             { id: 'floors', label: 'Floors', icon: Palette },
             { id: 'site', label: 'Plants & Plot', icon: Trees },
             { id: 'labels', label: 'Labels', icon: Tag },
@@ -1000,11 +1108,13 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                   setMode(m.id);
                   if (m.id !== 'view' && m.id !== 'labels') setDrawerOpen(true);
                   if (m.id === 'staircase') setPanelTab('staircase');
+                  else if (m.id === 'cutout') setPanelTab('cutout');
                   else if (m.id === 'floors') setPanelTab('floors');
                   else if (m.id === 'site') setPanelTab('landscape');
                   else if (m.id === 'furniture' && panelTab !== 'library' && panelTab !== 'inspector') setPanelTab('library');
                   if (m.id !== 'furniture') setSelectedFurnId(null);
                   if (m.id !== 'staircase') setSelectedStairId(null);
+                  if (m.id !== 'cutout') setSelectedCutoutId(null);
                   if (m.id !== 'site') setSelectedTreeId(null);
                 }}
                 className={`flex items-center gap-1 rounded-lg px-2 py-1 transition-all ${
@@ -1099,6 +1209,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
           {[
             { label: 'Furniture', val: showFurniture, set: setShowFurniture },
             { label: 'Stairs', val: showStaircases, set: setShowStaircases },
+            { label: 'Cutouts/Rails', val: showCutouts, set: setShowCutouts },
             { label: 'Textures', val: showTextures, set: setShowTextures },
             { label: 'Overhangs', val: showOverhang, set: setShowOverhang },
             { label: 'Trees', val: showTrees, set: setShowTrees },
@@ -1231,6 +1342,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
             onPointerDown={() => {
               if (mode === 'furniture') setSelectedFurnId(null);
               if (mode === 'staircase') setSelectedStairId(null);
+              if (mode === 'cutout') setSelectedCutoutId(null);
               if (mode === 'site') setSelectedTreeId(null);
             }}
             onPointerMove={handlePointerMove}
@@ -1412,8 +1524,9 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               />
             )}
 
-            {/* Room Floor Finishes + Custom Per-Room Color Tint (True Polygon Fill for L-Shapes & Custom Shapes!) */}
+            {/* Room Floor Finishes + Custom Per-Room Color Tint (True Polygon Fill; Open-to-Below Stair Voids stay open!) */}
             {resolvedRooms.map((r) => {
+              if (isExcludedVoidRoom(r, project.activeFloor)) return null;
               const isRoomSel = mode === 'floors' && selectedRoomObj?.id === r.id;
               const polyPts = getShapePolygon(r)
                 .map(([x, y]) => `${(x * pxPerM).toFixed(1)},${(y * pxPerM).toFixed(1)}`)
@@ -1517,6 +1630,36 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                   }}
                   onRotateStart={() => {
                     setDragOp({ kind: 'stairRotate', id: st.id });
+                  }}
+                />
+              ))}
+
+            {/* Top-Floor Manual Slab Cutouts & Protective Handrails (Click edges to toggle RAIL / OPEN!) */}
+            {showCutouts &&
+              cutouts.map((cut) => (
+                <FloorCutoutSVG
+                  key={cut.id}
+                  cutout={cut}
+                  pxPerM={pxPerM}
+                  interactive={mode === 'cutout' || mode === 'staircase'}
+                  selected={selectedCutoutId === cut.id && (mode === 'cutout' || mode === 'staircase')}
+                  onSelectMove={(e) => {
+                    const p = toMeters(e);
+                    setMode('cutout');
+                    setPanelTab('cutout');
+                    setSelectedFurnId(null);
+                    setSelectedStairId(null);
+                    setSelectedCutoutId(cut.id);
+                    setDragOp({ kind: 'cutoutMove', id: cut.id, dx: p.xM - cut.xM, dy: p.yM - cut.yM });
+                  }}
+                  onToggleEdge={(edgeIdx) => {
+                    const nextEdges = [...cut.railingEdges];
+                    nextEdges[edgeIdx] = !nextEdges[edgeIdx];
+                    patchCutout(cut.id, { railingEdges: nextEdges });
+                  }}
+                  onResizeHandle={(handle) => {
+                    setSelectedCutoutId(cut.id);
+                    setDragOp({ kind: 'cutoutResize', id: cut.id, handle, orig: { ...cut } });
                   }}
                 />
               ))}
@@ -1713,6 +1856,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               const cx = (polyCx + defaultOffsetX + off.dxM) * pxPerM;
               const cy = (polyCy + defaultOffsetY + off.dyM) * pxPerM;
               const sf = getShapeAreaSqFt(r);
+              const isVoidRoom = isExcludedVoidRoom(r, project.activeFloor);
 
               return (
                 <g
@@ -1761,7 +1905,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                         {fmtDim(r.wM, unit)} × {fmtDim(r.hM, unit)}
                       </text>
                       <text x={cx} y={cy + 16} textAnchor="middle" fill={tc.accent} fontSize="8.2" fontFamily="monospace" fontWeight="800" stroke={isPres ? 'rgba(255,255,255,0.94)' : 'none'} strokeWidth="2.6" paintOrder="stroke">
-                        {sf} sq.ft
+                        {isVoidRoom ? 'OPEN TO BELOW (0 FF)' : `${sf} sq.ft`}
                       </text>
                     </>
                   ) : (
@@ -1770,7 +1914,7 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                         {r.name.toUpperCase()}
                       </text>
                       <text x={cx} y={cy + 9} textAnchor="middle" fill={tc.muted} fontSize="8" fontFamily="monospace" fontWeight="600">
-                        {fmtDim(r.wM, unit)} × {fmtDim(r.hM, unit)} ({sf} sf)
+                        {isVoidRoom ? 'OPEN TO BELOW (0 FF)' : `${fmtDim(r.wM, unit)} × ${fmtDim(r.hM, unit)} (${sf} sf)`}
                       </text>
                     </>
                   )}
@@ -1976,8 +2120,8 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               )}
             </div>
 
-            {/* Tabs: Furniture | Stairs | Floors | Plants | Item */}
-            <div className="grid grid-cols-5 gap-0.5 rounded-lg bg-slate-100 p-1 text-[10px] font-bold">
+            {/* Tabs: Furn | Stairs | Cut/Rail | Floors | Plants | Item */}
+            <div className="grid grid-cols-6 gap-0.5 rounded-lg bg-slate-100 p-1 text-[9.5px] font-bold">
               <button
                 onClick={() => {
                   setPanelTab('library');
@@ -1996,6 +2140,16 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                 className={`rounded py-1 ${panelTab === 'staircase' ? 'bg-slate-900 text-teal-300 shadow-sm' : 'text-slate-600'}`}
               >
                 Stairs
+              </button>
+              <button
+                onClick={() => {
+                  setPanelTab('cutout');
+                  setMode('cutout');
+                  setSelectedFurnId(null);
+                }}
+                className={`rounded py-1 ${panelTab === 'cutout' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600'}`}
+              >
+                Cut
               </button>
               <button
                 onClick={() => {
@@ -2025,7 +2179,166 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
               </button>
             </div>
 
-            {panelTab === 'floors' ? (
+            {panelTab === 'cutout' ? (
+              <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 text-xs">
+                <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-2 text-[10.5px] text-rose-950">
+                  <strong>Top-Floor Slab Cutout & Handrails:</strong> Cut open the top landing or double-height void, drag the 4 red corners to size, and click any edge (<strong>RAIL / OPEN</strong>) to add protective balustrades. Cutout area is automatically deducted!
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => addManualCutout(false)}
+                    className="flex items-center justify-center gap-1 rounded-lg bg-rose-600 py-1.5 text-[10.5px] font-bold text-white hover:bg-rose-700"
+                  >
+                    <Fence className="h-3.5 w-3.5" /> + Cut Floor Slab
+                  </button>
+                  <button
+                    onClick={() => addManualCutout(true)}
+                    disabled={staircases.length === 0}
+                    className="flex items-center justify-center gap-1 rounded-lg border border-teal-600 bg-teal-50 py-1.5 text-[10.5px] font-bold text-teal-900 hover:bg-teal-100 disabled:opacity-40"
+                  >
+                    + Cut Around Stair
+                  </button>
+                </div>
+
+                {/* List of active cutouts */}
+                {cutouts.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Active Slab Cutouts ({cutouts.length})</div>
+                    {cutouts.map((ct) => (
+                      <button
+                        key={ct.id}
+                        onClick={() => {
+                          setSelectedCutoutId(ct.id);
+                          setMode('cutout');
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] ${
+                          selectedCutoutId === ct.id
+                            ? 'border-rose-500 bg-rose-50 font-bold text-rose-950'
+                            : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-400'
+                        }`}
+                      >
+                        <span className="truncate">{ct.label || 'Slab Cutout'}</span>
+                        <span className="font-mono text-[10px] text-rose-700">
+                          {ct.wM.toFixed(1)}×{ct.hM.toFixed(1)}m (-{getShapeAreaSqFt(ct)} sf)
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {selectedCutout ? (
+                  <div className="space-y-2.5 border-t border-slate-100 pt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-900">Edit Selected Cutout</span>
+                      <button
+                        onClick={() => deleteCutout(selectedCutout.id)}
+                        className="flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100"
+                      >
+                        <Trash2 className="h-3 w-3" /> Remove
+                      </button>
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-500">Label</label>
+                      <input
+                        type="text"
+                        value={selectedCutout.label}
+                        onChange={(e) => patchCutout(selectedCutout.id, { label: e.target.value })}
+                        className="w-full rounded border border-slate-300 px-2 py-1 text-xs font-bold"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] text-slate-500">Cut Width (m)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0.6"
+                          value={selectedCutout.wM}
+                          onChange={(e) => patchCutout(selectedCutout.id, { wM: Math.max(0.6, r2(Number(e.target.value) || 1)), polygon: undefined })}
+                          className="w-full rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-slate-500">Cut Depth (m)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0.6"
+                          value={selectedCutout.hM}
+                          onChange={(e) => patchCutout(selectedCutout.id, { hM: Math.max(0.6, r2(Number(e.target.value) || 1)), polygon: undefined })}
+                          className="w-full rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 text-[10px] font-bold uppercase text-slate-500">Protective Handrail Edges</div>
+                      <div className="grid grid-cols-4 gap-1 font-mono text-[10px]">
+                        {['Top', 'Right', 'Bot', 'Left'].map((side, idx) => (
+                          <button
+                            key={side}
+                            onClick={() => {
+                              const next = [...selectedCutout.railingEdges];
+                              next[idx] = !next[idx];
+                              patchCutout(selectedCutout.id, { railingEdges: next });
+                            }}
+                            className={`rounded border py-1 font-bold ${
+                              selectedCutout.railingEdges[idx]
+                                ? 'border-slate-900 bg-slate-900 text-teal-300'
+                                : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                            }`}
+                          >
+                            {side}: {selectedCutout.railingEdges[idx] ? 'RAIL' : 'OPEN'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] text-slate-500">Handrail Style</label>
+                        <select
+                          value={selectedCutout.railingStyle}
+                          onChange={(e) => patchCutout(selectedCutout.id, { railingStyle: e.target.value as HandrailStyle })}
+                          className="w-full rounded border border-slate-300 px-1.5 py-1 text-xs"
+                        >
+                          <option value="glass_wood">Glass + Wood</option>
+                          <option value="steel">SS Steel Rail</option>
+                          <option value="parapet">Masonry Parapet</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-slate-500">Height (m)</label>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0.75"
+                          max="1.4"
+                          value={selectedCutout.railingHeightM}
+                          onChange={(e) => patchCutout(selectedCutout.id, { railingHeightM: r2(Number(e.target.value) || 1.05) })}
+                          className="w-full rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-2 rounded border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-semibold text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={selectedCutout.excludeFromArea !== false}
+                        onChange={(e) => patchCutout(selectedCutout.id, { excludeFromArea: e.target.checked })}
+                        className="accent-rose-600"
+                      />
+                      Deduct cutout area from floor total
+                    </label>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    Click any cutout on the plan (or add one above) to resize the opening and toggle Glass/Steel/Parapet protective handrails on each side.
+                  </p>
+                )}
+              </div>
+            ) : panelTab === 'floors' ? (
               <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 text-xs">
                 <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2 text-[10.5px] text-amber-950">
                   <strong>Per-Room Floor Styling:</strong> Click any room directly on the plan (or pick below) to change wood planks, marble tiles, or custom floor color! Works in both 2D & 3D Cutaway.
@@ -2647,16 +2960,26 @@ export const FinalPlanStep: React.FC<FinalPlanStepProps> = ({
                   {resolvedRooms.map((r) => {
                     const sqm = getShapeAreaSqM(r);
                     const sf = Math.round(sqm * SQFT_PER_SQM);
+                    const isVoid = isExcludedVoidRoom(r, project.activeFloor);
                     return (
-                      <tr key={r.id} className="border-b border-slate-100 font-mono">
+                      <tr key={r.id} className={`border-b border-slate-100 font-mono ${isVoid ? 'bg-rose-50/50 text-rose-800' : ''}`}>
                         <td className="p-1.5 text-slate-500">{String(r.number).padStart(2, '0')}</td>
-                        <td className="p-1.5 font-sans font-semibold text-slate-800">{r.name}</td>
+                        <td className="p-1.5 font-sans font-semibold text-slate-800">
+                          {r.name} {isVoid && <span className="ml-1 rounded bg-rose-100 px-1 py-0.5 text-[9px] font-bold text-rose-700">VOID · EXCLUDED</span>}
+                        </td>
                         <td className="p-1.5 text-slate-500">{fmtDim(r.wM, unit)}×{fmtDim(r.hM, unit)}</td>
-                        <td className="p-1.5 text-right font-bold text-slate-900">{sf}</td>
-                        <td className="p-1.5 text-right text-slate-500">{sqm.toFixed(1)}</td>
+                        <td className={`p-1.5 text-right font-bold ${isVoid ? 'line-through text-rose-400' : 'text-slate-900'}`}>{isVoid ? `0 (${sf})` : sf}</td>
+                        <td className="p-1.5 text-right text-slate-500">{isVoid ? '0.0' : sqm.toFixed(1)}</td>
                       </tr>
                     );
                   })}
+                  {developedPlan.cutoutDeductSqFt > 0 && (
+                    <tr className="border-b border-rose-200 bg-rose-50/70 font-mono text-rose-800">
+                      <td colSpan={3} className="p-1.5 font-sans font-semibold">− Manual Slab Cutout(s) Deduction</td>
+                      <td className="p-1.5 text-right font-bold">−{developedPlan.cutoutDeductSqFt.toLocaleString()}</td>
+                      <td className="p-1.5 text-right">−{developedPlan.cutoutDeductSqM.toFixed(1)}</td>
+                    </tr>
+                  )}
                   <tr className="border-t border-slate-300 bg-slate-50 font-mono font-bold">
                     <td colSpan={3} className="p-1.5 font-sans text-slate-700">Total Net Carpet Area</td>
                     <td className="p-1.5 text-right text-slate-900">{developedPlan.carpetSqFt.toLocaleString()}</td>

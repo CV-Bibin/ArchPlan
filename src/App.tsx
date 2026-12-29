@@ -11,13 +11,13 @@ import {
 } from './types/architecture';
 import { createBlankProject, createReferenceVillaProject } from './utils/presets';
 import {
-  autoFitMassingToGroundWalls,
   buildCADDirectlyFromMassing,
+  createDefaultStairCutout,
   createGridFromMassing,
   derivePlanRoomsForCAD,
-  extractGroundFloorRefs,
-  generateMassingFromBubbles,
   isOrthogonalPolygon,
+  syncCADWithRooms,
+  syncMassingWithRooms,
 } from './utils/cadCompiler';
 import { autoPopulateFurnitureForCAD, fitPlotAndLandscapeToCAD } from './utils/furnitureLibrary';
 import { createStaircaseFromCatalog, fitStaircaseToRoom } from './utils/staircaseEngine';
@@ -61,9 +61,11 @@ function emptyFloorFromGround(prev: ProjectState): FloorDesignData {
           ...gfStairRoom,
           id: `ff-stair-${Date.now()}`,
           number: 1,
-          name: 'Stair Landing',
+          name: 'Stair Void (Open to Below)',
           floor: 'first',
           isMainEntrance: false,
+          isStairVoid: true,
+          excludeFromArea: true, // Already counted on Ground Floor — DO NOT double-count on First Floor!
         },
       ]
     : [];
@@ -77,11 +79,59 @@ function emptyFloorFromGround(prev: ProjectState): FloorDesignData {
             yM: gfStairMassing?.yM ?? gfStairCadRoom!.yM,
             wM: gfStairMassing?.wM ?? gfStairCadRoom!.wM,
             hM: gfStairMassing?.hM ?? gfStairCadRoom!.hM,
+            polygon: gfStairMassing?.polygon ?? gfStairCadRoom?.polygon,
+            shapeKind: gfStairMassing?.shapeKind ?? gfStairCadRoom?.shapeKind,
             lockArea: false,
             locked: true, // locked vertically right above Ground Floor staircase!
+            isStairVoid: true,
+            excludeFromArea: true,
           },
         ]
       : [];
+
+  // If GF had a stair room but user hasn't placed a parametric stair yet, synthesize one so FF shows reversed stair immediately!
+  const sourceStairs =
+    (prev.cad.staircases || []).length > 0
+      ? prev.cad.staircases
+      : carriedMassing[0]
+      ? [
+          fitStaircaseToRoom(
+            createStaircaseFromCatalog(
+              'dogleg',
+              carriedMassing[0].xM + carriedMassing[0].wM / 2,
+              carriedMassing[0].yM + carriedMassing[0].hM / 2,
+              carriedRooms[0].id,
+              { mode: 'down' }
+            ),
+            {
+              id: carriedRooms[0].id,
+              number: 1,
+              name: carriedRooms[0].name,
+              category: 'staircase',
+              zone: 'semi-public',
+              xM: carriedMassing[0].xM,
+              yM: carriedMassing[0].yM,
+              wM: carriedMassing[0].wM,
+              hM: carriedMassing[0].hM,
+              floorFinish: 'granite',
+              levelM: 0.45,
+              showFurniture: false,
+            }
+          ),
+        ]
+      : [];
+
+  const reversedStairs = sourceStairs.map((st) => ({
+    ...st,
+    id: st.id.startsWith('ff-') ? st.id : `ff-${st.id}`,
+    mode: 'down' as const,
+    showCutLine: false, // Full descending look-down representation on First Floor!
+    locked: true,
+  }));
+
+  const defaultCutouts = reversedStairs.map((st) =>
+    createDefaultStairCutout(st, carriedMassing[0] || undefined)
+  );
 
   return {
     rooms: carriedRooms,
@@ -100,12 +150,8 @@ function emptyFloorFromGround(prev: ProjectState): FloorDesignData {
       roofOverhangM: prev.cad.roofOverhangM,
       cellAssignments: {},
       furniture: [],
-      staircases: (prev.cad.staircases || []).map((st) => ({
-        ...st,
-        id: `ff-${st.id}`,
-        mode: 'down' as const,
-        locked: true,
-      })),
+      staircases: reversedStairs,
+      cutouts: defaultCutouts,
       labelOffsets: {},
     },
   };
@@ -123,6 +169,7 @@ function normalizeProject(parsed: ProjectState): ProjectState {
       cellAssignments: parsed.cad.cellAssignments || {},
       furniture: Array.isArray(parsed.cad.furniture) ? parsed.cad.furniture : [],
       staircases: Array.isArray(parsed.cad.staircases) ? parsed.cad.staircases : [],
+      cutouts: Array.isArray(parsed.cad.cutouts) ? parsed.cad.cutouts : [],
       labelOffsets: parsed.cad.labelOffsets || {},
     },
   };
@@ -360,10 +407,18 @@ export default function App() {
 
   // Prepares Stage 05 rooms + door-aware furniture + clean plot/trees/legend EVERY time Stage 05 is opened!
   const prepareFinalSheet = (prev: ProjectState): ProjectState => {
+    const syncedMassing = syncMassingWithRooms(
+      prev.site,
+      prev.rooms,
+      prev.massing,
+      prev.activeFloor === 'first' ? prev.floorStore.ground : undefined,
+      prev.activeFloor
+    );
+    const syncedCad = syncCADWithRooms(prev.rooms, prev.cad, prev.activeFloor);
     const activeRooms =
-      prev.cad.rooms.length > 0
-        ? prev.cad.rooms
-        : derivePlanRoomsForCAD(prev.site, prev.rooms, prev.massing, prev.cad);
+      syncedCad.rooms.length > 0
+        ? syncedCad.rooms
+        : derivePlanRoomsForCAD(prev.site, prev.rooms, syncedMassing, syncedCad);
 
     if (activeRooms.length === 0) return prev;
 
@@ -382,13 +437,18 @@ export default function App() {
       }
     }
     const needsFurn = !prev.cad.furniture || prev.cad.furniture.length === 0;
-    const nextCadBase = { ...prev.cad, rooms: activeRooms, staircases: nextStairs };
+    const nextCutouts =
+      prev.activeFloor === 'first' && (!syncedCad.cutouts || syncedCad.cutouts.length === 0) && nextStairs.length > 0
+        ? nextStairs.map((st) => createDefaultStairCutout(st, activeRooms.find((r) => r.id === st.roomId)))
+        : syncedCad.cutouts || [];
+    const nextCadBase = { ...syncedCad, rooms: activeRooms, staircases: nextStairs, cutouts: nextCutouts };
     const furn = needsFurn ? autoPopulateFurnitureForCAD(nextCadBase, activeRooms) : prev.cad.furniture;
     const fit = fitPlotAndLandscapeToCAD(prev.site, nextCadBase);
 
     return {
       ...prev,
       groundCompleted: prev.activeFloor === 'ground' ? true : prev.groundCompleted,
+      massing: syncedMassing,
       site: { ...prev.site, plotCorners: fit.plotCorners },
       cad: {
         ...nextCadBase,
@@ -442,8 +502,35 @@ export default function App() {
       const savedCurrent = snapshotActiveFloor(prev);
       const nextStore = { ...prev.floorStore, [prev.activeFloor]: savedCurrent };
       const existingTarget = nextStore[targetFloor];
-      const loadedTarget =
+      let loadedTarget =
         existingTarget || (targetFloor === 'first' ? emptyFloorFromGround(prev) : createBlankProject());
+
+      // If switching to First Floor when FF already existed, mirror any updated GF staircases in reverse (mode: 'down')!
+      if (targetFloor === 'first' && existingTarget && prev.activeFloor === 'ground') {
+        const gfStairs = prev.cad.staircases || [];
+        if (gfStairs.length > 0) {
+          const syncedReversed = gfStairs.map((st) => ({
+            ...st,
+            id: st.id.startsWith('ff-') ? st.id : `ff-${st.id}`,
+            mode: 'down' as const,
+            showCutLine: false,
+            locked: true,
+          }));
+          const existingCutouts = loadedTarget.cad.cutouts || [];
+          const nextCutouts =
+            existingCutouts.length > 0
+              ? existingCutouts
+              : syncedReversed.map((st) => createDefaultStairCutout(st));
+          loadedTarget = {
+            ...loadedTarget,
+            cad: {
+              ...loadedTarget.cad,
+              staircases: syncedReversed,
+              cutouts: nextCutouts,
+            },
+          };
+        }
+      }
 
       return {
         ...prev,
@@ -473,25 +560,23 @@ export default function App() {
 
   const handleProceedToMassing = () => {
     setProject((prev) => {
-      const fresh = generateMassingFromBubbles(prev.site, prev.rooms);
-      if (prev.activeFloor === 'first' && prev.floorStore.ground) {
-        const gfRefs = extractGroundFloorRefs(prev.floorStore.ground);
-        const aligned = autoFitMassingToGroundWalls(
-          fresh,
-          prev.rooms,
-          gfRefs,
-          Math.max(4.5, prev.site.houseWidthM || 10),
-          Math.max(4.5, prev.site.houseLengthM || 12)
-        );
-        return { ...prev, massing: aligned };
-      }
-      return { ...prev, massing: fresh };
+      const synced = syncMassingWithRooms(
+        prev.site,
+        prev.rooms,
+        prev.massing,
+        prev.activeFloor === 'first' ? prev.floorStore.ground : undefined,
+        prev.activeFloor
+      );
+      const syncedCad = syncCADWithRooms(prev.rooms, prev.cad, prev.activeFloor);
+      return { ...prev, massing: synced, cad: syncedCad };
     });
     setStage(3);
     notify(
-      project.activeFloor === 'first'
-        ? 'Generated First Floor blocks snapped to Ground Floor load-bearing walls & room bays!'
-        : 'Generated proportional rectangular blocks from your bubbles — resize & align flush before gridding!'
+      project.massing.length > 0
+        ? 'Synced newly added/removed rooms with Stage 03 while preserving your custom room shapes!'
+        : project.activeFloor === 'first'
+        ? 'Generated First Floor shapes snapped to Ground Floor load-bearing walls!'
+        : 'Generated proportional room shapes from your bubbles — customize to L/Circle/Triangle/Any shape!'
     );
   };
 
@@ -508,6 +593,7 @@ export default function App() {
         ...nextCAD,
         furniture: [],
         staircases: prev.cad.staircases || [],
+        cutouts: prev.cad.cutouts || [],
         labelOffsets: {},
       },
     }));
@@ -525,24 +611,30 @@ export default function App() {
   };
 
   const handleSelectStage = (next: StageId) => {
-    if (next === 3 && project.massing.length === 0 && project.rooms.length > 0) {
-      setProject((prev) => {
-        const fresh = generateMassingFromBubbles(prev.site, prev.rooms);
-        if (prev.activeFloor === 'first' && prev.floorStore.ground) {
-          const gfRefs = extractGroundFloorRefs(prev.floorStore.ground);
-          return {
-            ...prev,
-            massing: autoFitMassingToGroundWalls(
-              fresh,
-              prev.rooms,
-              gfRefs,
-              Math.max(4.5, prev.site.houseWidthM || 10),
-              Math.max(4.5, prev.site.houseLengthM || 12)
-            ),
-          };
-        }
-        return { ...prev, massing: fresh };
-      });
+    if (next === 3 && project.rooms.length > 0) {
+      setProjectSilent((prev) => ({
+        ...prev,
+        massing: syncMassingWithRooms(
+          prev.site,
+          prev.rooms,
+          prev.massing,
+          prev.activeFloor === 'first' ? prev.floorStore.ground : undefined,
+          prev.activeFloor
+        ),
+        cad: syncCADWithRooms(prev.rooms, prev.cad, prev.activeFloor),
+      }));
+    } else if (next === 4) {
+      setProjectSilent((prev) => ({
+        ...prev,
+        massing: syncMassingWithRooms(
+          prev.site,
+          prev.rooms,
+          prev.massing,
+          prev.activeFloor === 'first' ? prev.floorStore.ground : undefined,
+          prev.activeFloor
+        ),
+        cad: syncCADWithRooms(prev.rooms, prev.cad, prev.activeFloor),
+      }));
     } else if (next === 5) {
       setProjectSilent((prev) => prepareFinalSheet(prev));
     }

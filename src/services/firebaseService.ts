@@ -13,7 +13,7 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { ProjectState, StageId } from '../types/architecture';
-import { getShapeAreaSqM, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
+import { getEffectiveFloorAreaSqM, getShapeAreaSqM, isExcludedVoidRoom, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
 
 export interface FirebaseConfigValues {
   apiKey: string;
@@ -158,23 +158,32 @@ function stripUndefined<T>(val: T): T {
 
 function estimateTotalBuiltUp(project: ProjectState): number {
   const calc = (
-    cadRooms: { xM: number; yM: number; wM: number; hM: number; polygon?: [number, number][]; exactAreaSqM?: number }[],
-    massing: { xM: number; yM: number; wM: number; hM: number; polygon?: [number, number][] }[],
-    rooms: { targetSqFt: number }[]
+    cadRooms: ProjectState['cad']['rooms'],
+    cutouts: ProjectState['cad']['cutouts'],
+    massing: ProjectState['massing'],
+    rooms: ProjectState['rooms'],
+    fl: 'ground' | 'first'
   ) => {
     if (cadRooms.length) {
-      return Math.round(cadRooms.reduce((s, r) => s + getShapeAreaSqM(r), 0) * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
+      const eff = getEffectiveFloorAreaSqM(cadRooms, cutouts, fl);
+      return Math.round(eff.netSlabSqM * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
     }
     if (massing.length) {
-      return Math.round(massing.reduce((s, b) => s + getShapeAreaSqM(b), 0) * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
+      const rmMap = new Map(rooms.map((r) => [r.id, r]));
+      const m2 = massing.reduce((s, b) => {
+        const rm = rmMap.get(b.roomId);
+        if (isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? fl, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, fl)) return s;
+        return s + getShapeAreaSqM(b);
+      }, 0);
+      return Math.round(m2 * SQFT_PER_SQM * WALL_ALLOWANCE_FACTOR);
     }
-    return Math.round(rooms.reduce((s, r) => s + (r.targetSqFt || 0), 0) * WALL_ALLOWANCE_FACTOR);
+    return Math.round(rooms.reduce((s, r) => (isExcludedVoidRoom(r, fl) ? s : s + (r.targetSqFt || 0)), 0) * WALL_ALLOWANCE_FACTOR);
   };
 
-  const cur = calc(project.cad.rooms, project.massing, project.rooms);
+  const cur = calc(project.cad.rooms, project.cad.cutouts, project.massing, project.rooms, project.activeFloor);
   const otherKey = project.activeFloor === 'ground' ? 'first' : 'ground';
   const other = project.site.floorsCount === 2 ? project.floorStore[otherKey] : undefined;
-  const otherVal = other ? calc(other.cad?.rooms || [], other.massing || [], other.rooms || []) : 0;
+  const otherVal = other ? calc(other.cad?.rooms || [], other.cad?.cutouts, other.massing || [], other.rooms || [], otherKey) : 0;
   return cur + otherVal;
 }
 

@@ -1,5 +1,6 @@
 import {
   CADFloorPlan,
+  FloorCutout,
   FloorDesignData,
   GridLine,
   LandscapeTree,
@@ -12,6 +13,7 @@ import {
   RoomShapeKind,
   RoomZone,
   SiteConfig,
+  StaircaseItem,
   StructuralColumn,
   WallOpening,
   WallSegment,
@@ -326,6 +328,63 @@ export function makePresetPolygon(
         [x0, y1],
       ];
     }
+    case 'circle': {
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      const rx = wM / 2;
+      const ry = hM / 2;
+      const segs = 24;
+      const pts: [number, number][] = [];
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        pts.push([round2(cx + Math.cos(a) * rx), round2(cy + Math.sin(a) * ry)]);
+      }
+      return pts;
+    }
+    case 'semicircle': {
+      // Flat bottom wall + smooth arched top bay (perfect for circular bay living/dining/veranda!)
+      const cx = (x0 + x1) / 2;
+      const rx = wM / 2;
+      const ry = Math.min(hM * 0.68, rx);
+      const cy = y0 + ry;
+      const pts: [number, number][] = [[x0, y1], [x0, round2(cy)]];
+      const segs = 14;
+      for (let i = 1; i < segs; i++) {
+        const a = Math.PI + (i / segs) * Math.PI; // PI -> 2*PI (top arc)
+        pts.push([round2(cx + Math.cos(a) * rx), round2(cy + Math.sin(a) * ry)]);
+      }
+      pts.push([x1, round2(cy)], [x1, y1]);
+      return pts;
+    }
+    case 'triangle': {
+      return [
+        [round2((x0 + x1) / 2), y0],
+        [x1, y1],
+        [x0, y1],
+      ];
+    }
+    case 'trapezoid': {
+      // Inclined / angled side wall shape (common for tapered plots & angled rooms!)
+      const inset = snapValue(Math.max(0.3, wM * 0.24), 0.15);
+      return [
+        [round2(x0 + inset), y0],
+        [x1, y0],
+        [x1, y1],
+        [x0, y1],
+      ];
+    }
+    case 'octagon': {
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      const rx = wM / 2;
+      const ry = hM / 2;
+      const pts: [number, number][] = [];
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+        pts.push([round2(cx + Math.cos(a) * rx), round2(cy + Math.sin(a) * ry)]);
+      }
+      return pts;
+    }
     default:
       return [
         [x0, y0],
@@ -403,6 +462,266 @@ function traceMergedCellsPolygon(cellList: { xM: number; yM: number; wM: number;
     }
   }
   return simplified.length >= 3 ? simplified : undefined;
+}
+
+
+// =========================================================================
+// STAIR VOID EXCLUSION, TOP-FLOOR SLAB CUTOUT DEDUCTION & LIVE STAGE SYNC
+// =========================================================================
+
+export function isExcludedVoidRoom(
+  r: { category?: RoomCategory; floor?: 'ground' | 'first'; isStairVoid?: boolean; excludeFromArea?: boolean },
+  activeFloor?: 'ground' | 'first'
+): boolean {
+  if (r.excludeFromArea === false) return false;
+  if (r.excludeFromArea === true || r.isStairVoid === true) return true;
+  // On First / Upper Floor, staircase footprint was already counted on Ground Floor — exclude automatically!
+  if ((r.floor === 'first' || activeFloor === 'first') && r.category === 'staircase') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Computes the EXACT area (m²) deducted by manual FloorCutout openings that sit inside counted rooms.
+ * Never double-subtracts an area that is ALREADY excluded via `isStairVoid` / `excludeFromArea`!
+ */
+export function computeCutoutDeductionSqM(
+  rooms: PlanRoomZone[],
+  cutouts?: FloorCutout[],
+  activeFloor?: 'ground' | 'first'
+): number {
+  if (!cutouts || cutouts.length === 0) return 0;
+  const countedRooms = rooms.filter((r) => !isExcludedVoidRoom(r, activeFloor));
+  if (countedRooms.length === 0) return 0;
+
+  let deductedSqM = 0;
+  for (const cut of cutouts) {
+    if (cut.excludeFromArea === false) continue;
+    const cutPoly = getShapePolygon(cut);
+    const cutArea = polygonAreaSqM(cutPoly);
+    if (cutArea <= 0.02) continue;
+
+    // Sample cutout area against counted rooms (10x10 grid inside cutout bounding box) for accurate non-rectangular overlap!
+    const b = polygonBounds(cutPoly);
+    const N = 10;
+    let insideCut = 0;
+    let insideCounted = 0;
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const px = b.xM + ((c + 0.5) / N) * b.wM;
+        const py = b.yM + ((r + 0.5) / N) * b.hM;
+        if (!pointInPolygon(px, py, cutPoly)) continue;
+        insideCut++;
+        if (countedRooms.some((rm) => pointInPolygon(px, py, getShapePolygon(rm)))) {
+          insideCounted++;
+        }
+      }
+    }
+    if (insideCut > 0 && insideCounted > 0) {
+      deductedSqM += cutArea * (insideCounted / insideCut);
+    }
+  }
+  return round2(deductedSqM);
+}
+
+/** Effective net floor slab area in m² (respects exact polygons, excludes FF stair voids, deducts manual slab cutouts!) */
+export function getEffectiveFloorAreaSqM(
+  rooms: PlanRoomZone[],
+  cutouts?: FloorCutout[],
+  activeFloor?: 'ground' | 'first'
+): { grossRoomSqM: number; excludedVoidSqM: number; cutoutDeductionSqM: number; netSlabSqM: number } {
+  let grossRoomSqM = 0;
+  let excludedVoidSqM = 0;
+  for (const r of rooms) {
+    const a = getShapeAreaSqM(r);
+    if (isExcludedVoidRoom(r, activeFloor)) {
+      excludedVoidSqM += a;
+    } else {
+      grossRoomSqM += a;
+    }
+  }
+  const cutoutDeductionSqM = computeCutoutDeductionSqM(rooms, cutouts, activeFloor);
+  const netSlabSqM = Math.max(0, round2(grossRoomSqM - cutoutDeductionSqM));
+  return {
+    grossRoomSqM: round2(grossRoomSqM),
+    excludedVoidSqM: round2(excludedVoidSqM),
+    cutoutDeductionSqM: round2(cutoutDeductionSqM),
+    netSlabSqM,
+  };
+}
+
+/**
+ * Syncs Stage 03 Massing blocks cleanly with Stage 01/02 rooms WITHOUT destroying existing custom shapes!
+ * - Preserves every existing room's exact custom polygon/L-shape/circle/triangle/size/position.
+ * - Prunes blocks whose rooms were deleted in Stage 01/02.
+ * - Generates & neatly places blocks for any newly added rooms!
+ */
+export function syncMassingWithRooms(
+  site: SiteConfig,
+  rooms: RoomNode[],
+  existingMassing: MassingBlock[],
+  groundFloor?: FloorDesignData,
+  activeFloor?: 'ground' | 'first'
+): MassingBlock[] {
+  const houseW = Math.max(4.5, round2(site.houseWidthM || 10));
+  const houseH = Math.max(4.5, round2(site.houseLengthM || 12));
+  const roomMap = new Map(rooms.map((r) => [r.id, r]));
+
+  // 1. Keep existing blocks for rooms that still exist (syncing void/exclude flags!)
+  const kept: MassingBlock[] = [];
+  const keptIds = new Set<string>();
+  for (const b of existingMassing) {
+    const rm = roomMap.get(b.roomId);
+    if (!rm) continue;
+    keptIds.add(b.roomId);
+    kept.push({
+      ...b,
+      isStairVoid: rm.isStairVoid ?? b.isStairVoid,
+      excludeFromArea: rm.excludeFromArea ?? b.excludeFromArea,
+    });
+  }
+
+  // 2. Find newly added rooms missing from massing
+  const missingRooms = rooms.filter((r) => !keptIds.has(r.id));
+  if (missingRooms.length === 0) {
+    return kept;
+  }
+
+  // Generate fresh proportional rectangles ONLY for newly added rooms
+  const freshMissing = generateMassingFromBubbles(site, missingRooms).map((b) => {
+    const rm = roomMap.get(b.roomId);
+    const isVoid = rm ? isExcludedVoidRoom(rm, activeFloor) : false;
+    return {
+      ...b,
+      isStairVoid: rm?.isStairVoid ?? (isVoid && rm?.category === 'staircase' ? true : undefined),
+      excludeFromArea: rm?.excludeFromArea ?? (isVoid ? true : undefined),
+    };
+  });
+
+  let addedBlocks = freshMissing;
+  if (activeFloor === 'first' && groundFloor) {
+    const gfRefs = extractGroundFloorRefs(groundFloor);
+    // Temporarily lock kept blocks so auto-fit only snaps the newly added rooms to open GF bays!
+    const combined = [
+      ...kept.map((b) => ({ ...b, locked: true })),
+      ...freshMissing,
+    ];
+    const fitted = autoFitMassingToGroundWalls(combined, rooms, gfRefs, houseW, houseH);
+    addedBlocks = fitted.slice(kept.length);
+  }
+
+  // Gently push only newly added blocks out of existing blocks (keeping existing user shapes 100% locked!)
+  const lockedExisting = kept.map((b) => ({ ...b, locked: true }));
+  const relaxed = relaxMassingOverlaps([...lockedExisting, ...addedBlocks], houseW, houseH, 28);
+  return [
+    ...kept, // restore original lock flags on existing blocks!
+    ...relaxed.slice(kept.length),
+  ];
+}
+
+/**
+ * Syncs Stage 04/05 CAD rooms, cellAssignments & furniture whenever rooms are added, renamed, or deleted in Stage 01/02!
+ */
+export function syncCADWithRooms(
+  rooms: RoomNode[],
+  cad: CADFloorPlan,
+  activeFloor?: 'ground' | 'first'
+): CADFloorPlan {
+  const roomMap = new Map(rooms.map((r) => [r.id, r]));
+  let changed = false;
+
+  // Prune deleted rooms & propagate updated names/numbers/zones/void flags
+  const nextRooms: PlanRoomZone[] = [];
+  for (const r of cad.rooms) {
+    const src = roomMap.get(r.id);
+    if (!src) {
+      changed = true;
+      continue;
+    }
+    const isVoid = isExcludedVoidRoom(src, activeFloor);
+    if (
+      r.name !== src.name ||
+      r.number !== src.number ||
+      r.zone !== src.zone ||
+      r.category !== src.category ||
+      Boolean(r.excludeFromArea) !== isVoid
+    ) {
+      changed = true;
+      nextRooms.push({
+        ...r,
+        name: src.name,
+        number: src.number,
+        zone: src.zone,
+        category: src.category,
+        isStairVoid: src.isStairVoid ?? r.isStairVoid,
+        excludeFromArea: src.excludeFromArea ?? (isVoid ? true : undefined),
+      });
+    } else {
+      nextRooms.push(r);
+    }
+  }
+
+  // Prune deleted room IDs from cellAssignments
+  const nextAssign: Record<string, string | null> = {};
+  for (const [k, v] of Object.entries(cad.cellAssignments || {})) {
+    if (v && !roomMap.has(v)) {
+      changed = true;
+      nextAssign[k] = null;
+    } else {
+      nextAssign[k] = v;
+    }
+  }
+
+  // Prune furniture belonging to deleted rooms
+  const nextFurn = (cad.furniture || []).filter((f) => {
+    if (f.roomId && !roomMap.has(f.roomId)) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+
+  if (!changed) return cad;
+  return {
+    ...cad,
+    rooms: nextRooms,
+    cellAssignments: nextAssign,
+    furniture: nextFurn,
+  };
+}
+
+/**
+ * Automatically creates an editable Top-Floor Stairwell Cutout + Protective Guardrails around a carried-over GF staircase!
+ * Leaves 1 arrival side open for walking onto the top landing and enables guardrails on the 3 open drop-off edges.
+ */
+export function createDefaultStairCutout(
+  stair: StaircaseItem,
+  room?: { xM: number; yM: number; wM: number; hM: number }
+): FloorCutout {
+  const wM = room ? round2(room.wM) : round2(Math.max(1.6, stair.flightWidthM * 2 + stair.wellGapM + 0.2));
+  const hM = room ? round2(room.hM) : round2(Math.max(2.4, 3.2));
+  const xM = room ? round2(room.xM) : round2(stair.xM - wM / 2);
+  const yM = room ? round2(room.yM) : round2(stair.yM - hM / 2);
+
+  // Determine open entry side from stair rotation (default Top/North=0, Right/East=1, Bottom/South=2, Left/West=3)
+  const rotNorm = (((stair.rotationDeg || 0) % 360) + 360) % 360;
+  const openEdge = rotNorm >= 45 && rotNorm < 135 ? 0 : rotNorm >= 135 && rotNorm < 225 ? 1 : rotNorm >= 225 && rotNorm < 315 ? 2 : 3;
+  const railingEdges = [0, 1, 2, 3].map((idx) => idx !== openEdge);
+
+  return {
+    id: `cut-${stair.id}`,
+    label: 'STAIR VOID',
+    xM,
+    yM,
+    wM,
+    hM,
+    railingEdges,
+    railingStyle: 'glass_wood',
+    railingHeightM: 1.05,
+    excludeFromArea: true,
+    linkedStairId: stair.id,
+  };
 }
 
 export const snapValue = (v: number, step = 0.15) => (step > 0 ? round2(Math.round(v / step) * step) : round2(v));
@@ -710,6 +1029,8 @@ export function buildRoomsAndWallsFromGrid(
       polygon: tracedPoly,
       shapeKind: tracedPoly ? 'custom' : 'rect',
       exactAreaSqM: exactCellSqM,
+      isStairVoid: room.isStairVoid,
+      excludeFromArea: room.excludeFromArea,
       floorFinish: DEFAULT_FINISH_BY_CAT[room.category] || 'vitrified',
       levelM: room.category === 'courtyard' ? 0.38 : room.category === 'toilet' ? 0.42 : room.category === 'car_porch' ? 0.15 : room.category === 'sitout' ? 0.3 : 0.45,
       showFurniture: room.category !== 'foyer' && room.category !== 'car_porch',
@@ -1025,7 +1346,7 @@ export function getCADMetrics(cad: CADFloorPlan) {
   const grossWallSqM = (extWallM + cavWallM + intWallM) * 3.0 + lowWallM * 0.45;
   const netWallSqM = Math.max(0, grossWallSqM - openingAreaSqM);
 
-  const carpetSqM = cad.rooms.reduce((s, r) => s + getShapeAreaSqM(r), 0);
+  const carpetSqM = getEffectiveFloorAreaSqM(cad.rooms, cad.cutouts).netSlabSqM;
   const carpetSqFt = Math.round(carpetSqM * 10.7639);
   const estBuiltUpSqFt = Math.round(carpetSqFt * 1.12);
 
@@ -1192,6 +1513,7 @@ export function getClientTargetSummary(
   const zoneTotals = emptyZones();
   let programNetSqFt = 0;
   for (const r of rooms) {
+    if (isExcludedVoidRoom(r)) continue;
     const sf = Math.max(0, Math.round(r.targetSqFt || 0));
     programNetSqFt += sf;
     zoneTotals[r.zone] = (zoneTotals[r.zone] || 0) + sf;
@@ -1204,6 +1526,10 @@ export function getClientTargetSummary(
   const assignedIds = new Set<string>();
   for (const c of cells) {
     if (c.assignedRoomId || c.status === 'collision') {
+      if (c.assignedRoom && isExcludedVoidRoom(c.assignedRoom)) {
+        if (c.assignedRoomId) assignedIds.add(c.assignedRoomId);
+        continue;
+      }
       gridBayNetSqM += c.wM * c.hM;
       if (c.assignedRoomId) assignedIds.add(c.assignedRoomId);
     }
@@ -1215,10 +1541,13 @@ export function getClientTargetSummary(
   const cadZoneTotals = emptyZones();
   let cadCarpetSqM = 0;
   for (const r of cad.rooms) {
+    if (isExcludedVoidRoom(r)) continue;
     const aM = getShapeAreaSqM(r);
     cadCarpetSqM += aM;
     cadZoneTotals[r.zone] = (cadZoneTotals[r.zone] || 0) + Math.round(aM * SQFT_PER_SQM);
   }
+  const cutoutDeductM = computeCutoutDeductionSqM(cad.rooms, cad.cutouts);
+  cadCarpetSqM = Math.max(0, round2(cadCarpetSqM - cutoutDeductM));
   const cadCarpetSqFt = Math.round(cadCarpetSqM * SQFT_PER_SQM);
   // Real engineering wall footprint area from drafted walls (with 8% junction deduction) when walls exist!
   const rawWallFootprintSqM = cad.walls.reduce((s, w) => s + wallLength(w) * w.thicknessM, 0) * 0.92;
@@ -1615,6 +1944,8 @@ export function buildCADDirectlyFromMassing(
       polygon: pts,
       shapeKind: b.shapeKind || (pts ? 'custom' : 'rect'),
       exactAreaSqM: round2(getShapeAreaSqM(b)),
+      isStairVoid: r.isStairVoid ?? b.isStairVoid,
+      excludeFromArea: r.excludeFromArea ?? b.excludeFromArea,
       floorFinish: DEFAULT_FINISH_BY_CAT[r.category] || 'vitrified',
       levelM: r.category === 'courtyard' ? 0.38 : r.category === 'toilet' ? 0.42 : r.category === 'car_porch' ? 0.15 : r.category === 'sitout' ? 0.3 : 0.45,
       showFurniture: r.category !== 'foyer' && r.category !== 'car_porch',
@@ -1725,6 +2056,8 @@ export function derivePlanRoomsForCAD(
         polygon: b.polygon,
         shapeKind: b.shapeKind,
         exactAreaSqM: round2(getShapeAreaSqM(b)),
+        isStairVoid: r.isStairVoid ?? b.isStairVoid,
+        excludeFromArea: r.excludeFromArea ?? b.excludeFromArea,
         floorFinish: DEFAULT_FINISH_BY_CAT[r.category] || 'vitrified',
         levelM: r.category === 'courtyard' ? 0.38 : r.category === 'toilet' ? 0.42 : r.category === 'car_porch' ? 0.15 : r.category === 'sitout' ? 0.3 : 0.45,
         showFurniture: true,

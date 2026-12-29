@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Edit3, Target } from 'lucide-react';
 import { CADFloorPlan, FloorDesignData, FloorLevel, MassingBlock, RoomNode, SiteConfig, StageId } from '../types/architecture';
-import { getAreaStatus, getClientTargetSummary, getShapeAreaSqM, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
+import { getAreaStatus, getClientTargetSummary, getEffectiveFloorAreaSqM, getShapeAreaSqM, isExcludedVoidRoom, SQFT_PER_SQM, WALL_ALLOWANCE_FACTOR } from '../utils/cadCompiler';
 
 interface AreaTrackerBarProps {
   stage: StageId;
@@ -14,17 +14,25 @@ interface AreaTrackerBarProps {
   onUpdateClientTarget: (groundSqFt: number, firstSqFt: number) => void;
 }
 
-function estimateFloorBuiltUp(data?: FloorDesignData): number {
+function estimateFloorBuiltUp(data?: FloorDesignData, floor?: FloorLevel): number {
   if (!data) return 0;
   if (data.cad?.rooms?.length) {
-    const carpet = Math.round(data.cad.rooms.reduce((s, r) => s + getShapeAreaSqM(r), 0) * SQFT_PER_SQM);
+    const eff = getEffectiveFloorAreaSqM(data.cad.rooms, data.cad.cutouts, floor);
+    const carpet = Math.round(eff.netSlabSqM * SQFT_PER_SQM);
     return Math.round(carpet * WALL_ALLOWANCE_FACTOR);
   }
   if (data.massing?.length) {
-    const net = Math.round(data.massing.reduce((s, b) => s + getShapeAreaSqM(b), 0) * SQFT_PER_SQM);
-    return Math.round(net * WALL_ALLOWANCE_FACTOR);
+    const roomMap = new Map(data.rooms.map((r) => [r.id, r]));
+    const netSqM = data.massing.reduce((s, b) => {
+      const rm = roomMap.get(b.roomId);
+      if (isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? floor, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, floor)) {
+        return s;
+      }
+      return s + getShapeAreaSqM(b);
+    }, 0);
+    return Math.round(Math.round(netSqM * SQFT_PER_SQM) * WALL_ALLOWANCE_FACTOR);
   }
-  const net = data.rooms.reduce((s, r) => s + (r.targetSqFt || 0), 0);
+  const net = data.rooms.reduce((s, r) => (isExcludedVoidRoom(r, floor) ? s : s + (r.targetSqFt || 0)), 0);
   return Math.round(net * WALL_ALLOWANCE_FACTOR);
 }
 
@@ -43,10 +51,17 @@ export const AreaTrackerBar: React.FC<AreaTrackerBarProps> = ({
   const [draftFf, setDraftFf] = useState<string>(site.firstTargetSqFt ? String(site.firstTargetSqFt) : '');
 
   const summary = useMemo(() => getClientTargetSummary(site, rooms, cad), [site, rooms, cad]);
-  const massingNetSqFt = useMemo(
-    () => Math.round(massing.reduce((s, b) => s + getShapeAreaSqM(b), 0) * SQFT_PER_SQM),
-    [massing]
-  );
+  const massingNetSqFt = useMemo(() => {
+    const rmMap = new Map(rooms.map((r) => [r.id, r]));
+    const netM2 = massing.reduce((s, b) => {
+      const rm = rmMap.get(b.roomId);
+      if (isExcludedVoidRoom({ category: rm?.category, floor: rm?.floor ?? activeFloor, isStairVoid: b.isStairVoid ?? rm?.isStairVoid, excludeFromArea: b.excludeFromArea ?? rm?.excludeFromArea }, activeFloor)) {
+        return s;
+      }
+      return s + getShapeAreaSqM(b);
+    }, 0);
+    return Math.round(netM2 * SQFT_PER_SQM);
+  }, [massing, rooms, activeFloor]);
   const massingBuiltUpSqFt = Math.round(massingNetSqFt * WALL_ALLOWANCE_FACTOR);
   const hasCad = cad.rooms.length > 0;
 
@@ -66,7 +81,7 @@ export const AreaTrackerBar: React.FC<AreaTrackerBarProps> = ({
   const status = getAreaStatus(activeBuiltUp, activeFloorTarget);
 
   // Combined G+1 check (for 2-floor projects)
-  const otherBuiltUp = useMemo(() => estimateFloorBuiltUp(otherFloorData), [otherFloorData]);
+  const otherBuiltUp = useMemo(() => estimateFloorBuiltUp(otherFloorData, activeFloor === 'ground' ? 'first' : 'ground'), [otherFloorData, activeFloor]);
   const combinedBuiltUp = site.floorsCount === 2 ? activeBuiltUp + otherBuiltUp : activeBuiltUp;
   const combinedTarget = summary.clientTotalSqFt;
 
